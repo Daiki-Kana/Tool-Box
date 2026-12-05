@@ -1646,12 +1646,18 @@
   <!-- Connection Blocker & Toast (待機クルクル ＆ 2.5秒ワイヤー ＆ 中央チェックマーク) -->
   <div id="connectionBlocker" class="conn-blocker hidden" aria-live="polite">
     <div class="blocker-container">
-      <!-- 1. 未接続時: 中央クルクル(スピナー) -->
+      <!-- 1. 未接続時: 中央クルクル(スピナー) & メニューへ戻るアイコン -->
       <div class="blocker-waiting" id="blockerWaiting">
         <svg class="spinner-svg" width="52" height="52" viewBox="0 0 50 50">
           <circle cx="25" cy="25" r="20" fill="none" stroke="rgba(0, 0, 0, 0.08)" stroke-width="3.5"></circle>
           <circle cx="25" cy="25" r="20" fill="none" stroke="#111113" stroke-width="3.5" stroke-dasharray="80" stroke-dashoffset="60" stroke-linecap="round"></circle>
         </svg>
+        <button type="button" id="btnBlockerClose" class="btn-icon" style="width: 40px; height: 40px; background: rgba(0,0,0,0.05); color: #111113;" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
 
       <!-- 2. 接続完了時: 2.5秒ワイヤーアニメーション ＆ 中央チェックマーク -->
@@ -2336,6 +2342,23 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"></line>
             <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <!-- 接続方式切り替えタブ (Cloud Tunnel / Local Wi-Fi) -->
+      <div class="tab-bar" id="qrTabBar">
+        <button type="button" class="tab-item active" id="tabQrTunnel" aria-label="Cloud Tunnel">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>
+          </svg>
+        </button>
+        <button type="button" class="tab-item" id="tabQrLocal" aria-label="Local Wi-Fi">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
+            <path d="M1.42 9a16 16 0 0 1 21.16 0"></path>
+            <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+            <line x1="12" y1="20" x2="12.01" y2="20"></line>
           </svg>
         </button>
       </div>
@@ -3878,16 +3901,33 @@
           try {
             const u = new URL(detectedUrl);
             const roomParam = u.searchParams.get('room');
-            if (roomParam) {
-              window.location.href = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomParam)}`;
+            const serverParam = u.searchParams.get('server');
+            const isDetectedHttp = u.protocol === 'http:';
+            const isCurrentHttps = window.location.protocol === 'https:';
+
+            // HTTPSページからローカルWi-Fi(http://)のQRを読んだ場合、Mixed Content回避のため直接ローカルURLへ遷移
+            if (isDetectedHttp && isCurrentHttps) {
+              window.location.href = detectedUrl;
               return;
             }
-            const serverParam = u.searchParams.get('server');
-            const targetServer = serverParam || u.origin;
-            localStorage.setItem('wss_server_target', targetServer);
+
             if (checkIsStaticHost()) {
-              window.location.href = `${window.location.origin}${window.location.pathname}?server=${encodeURIComponent(targetServer)}`;
-              return;
+              const nextUrl = new URL(`${window.location.origin}${window.location.pathname}`);
+              if (roomParam) nextUrl.searchParams.set('room', roomParam);
+              const isStaticTarget = u.hostname.endsWith('.vercel.app') || u.hostname.endsWith('.pages.dev') || u.hostname.endsWith('.github.io');
+              const targetServer = serverParam || (!isStaticTarget ? u.origin : '');
+              if (targetServer) {
+                if (targetServer.startsWith('http://') && isCurrentHttps) {
+                  window.location.href = detectedUrl;
+                  return;
+                }
+                localStorage.setItem('wss_server_target', targetServer);
+                nextUrl.searchParams.set('server', targetServer);
+              }
+              if (roomParam || targetServer) {
+                window.location.href = nextUrl.toString();
+                return;
+              }
             }
           } catch (e) {}
           window.location.href = detectedUrl;
@@ -3985,6 +4025,19 @@
     const copyUrlBtn = document.getElementById('copyUrlBtn');
     const inputServerUrl = document.getElementById('inputServerUrl');
     const btnSaveServerUrl = document.getElementById('btnSaveServerUrl');
+    const qrTabBar = document.getElementById('qrTabBar');
+    const tabQrTunnel = document.getElementById('tabQrTunnel');
+    const tabQrLocal = document.getElementById('tabQrLocal');
+
+    function setActiveQrTab(tab) {
+      activeQrTab = tab === 'local' ? 'local' : 'tunnel';
+      if (tabQrTunnel) tabQrTunnel.classList.toggle('active', activeQrTab === 'tunnel');
+      if (tabQrLocal) tabQrLocal.classList.toggle('active', activeQrTab === 'local');
+      updateQrDisplay();
+    }
+
+    if (tabQrTunnel) tabQrTunnel.addEventListener('click', () => setActiveQrTab('tunnel'));
+    if (tabQrLocal) tabQrLocal.addEventListener('click', () => setActiveQrTab('local'));
 
     async function renderQrCode(targetUrl) {
       if (!targetUrl) return;
@@ -4011,30 +4064,42 @@
       }
     }
 
+    // baseOrigin と serverOrigin・peerRoomId を組み合わせてスマホ接続用URLを生成
+    function buildJoinUrl(baseOrigin, serverOrigin) {
+      try {
+        const cleanBase = String(baseOrigin || '').replace(/\/$/, '');
+        if (!cleanBase) return '';
+        const u = new URL(`${cleanBase}/`);
+        if (peerRoomId) u.searchParams.set('room', peerRoomId);
+        if (serverOrigin) u.searchParams.set('server', String(serverOrigin).replace(/\/$/, ''));
+        return u.toString();
+      } catch (e) {
+        return baseOrigin || '';
+      }
+    }
+
     // スマホからアクセス可能なPCホスト接続用URLを確実に解決するヘルパー
     function getHostJoinUrl() {
       const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
       let baseOrigin = `${window.location.origin}${window.location.pathname}`.replace(/\/$/, '');
 
+      if (activeQrTab === 'local' && serverInfo && serverInfo.localRemoteUrl) {
+        return buildJoinUrl(serverInfo.localRemoteUrl, serverInfo.localRemoteUrl);
+      }
+
       if (isLocalHost) {
-        // ローカルPC環境の場合、スマホから直接通信可能なトンネルURL（最優先: 4G/5G・別Wi-Fi対応）またはローカルIPを使用
         if (serverInfo && serverInfo.tunnelRemoteUrl) {
-          baseOrigin = serverInfo.tunnelRemoteUrl.replace(/\/$/, '');
+          const savedDeployHost = localStorage.getItem('wss_deploy_host') || '';
+          const entryHost = savedDeployHost || serverInfo.tunnelRemoteUrl;
+          return buildJoinUrl(entryHost, serverInfo.tunnelRemoteUrl);
         } else if (serverInfo && serverInfo.localRemoteUrl) {
-          baseOrigin = serverInfo.localRemoteUrl.replace(/\/$/, '');
+          return buildJoinUrl(serverInfo.localRemoteUrl, serverInfo.localRemoteUrl);
         }
       }
 
       if (peerRoomId) {
-        // WebRTC ルームIDと WebSocketサーバーターゲットを同時に付与（デュアル接続冗長性）
-        if (isLocalHost && serverInfo && serverInfo.tunnelRemoteUrl) {
-          const tunnelHost = serverInfo.tunnelRemoteUrl.replace(/\/$/, '');
-          return `${tunnelHost}/?room=${peerRoomId}&server=${encodeURIComponent(tunnelHost)}`;
-        } else if (isLocalHost && serverInfo && serverInfo.localRemoteUrl) {
-          const localHost = serverInfo.localRemoteUrl.replace(/\/$/, '');
-          return `${localHost}/?room=${peerRoomId}&server=${encodeURIComponent(localHost)}`;
-        }
-        return `${baseOrigin}/?room=${peerRoomId}`;
+        const cfg = getTargetServerConfig();
+        return buildJoinUrl(baseOrigin, cfg.hasCustomServer ? cfg.httpOrigin : '');
       }
 
       return baseOrigin;
@@ -4045,35 +4110,32 @@
       const isStaticHost = checkIsStaticHost();
       const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
 
+      if (qrTabBar) {
+        // 静的ホスト単体（ローカルサーバー未接続）時はタブ切替不要
+        qrTabBar.style.display = (isStaticHost && !cfg.hasCustomServer && !serverInfo) ? 'none' : 'flex';
+      }
+
       let targetUrl = '';
 
-      // PC側でWebRTCルームID（peerRoomId）が準備できている場合は最優先でスマホ接続URLを生成
-      if (peerRoomId) {
-        targetUrl = getHostJoinUrl();
-      } else if (activeQrTab === 'tunnel') {
-        if (serverInfo && serverInfo.tunnelRemoteUrl) {
-          const savedDeployHost = localStorage.getItem('wss_deploy_host') || '';
-          const baseHost = isStaticHost 
-            ? `${window.location.origin}${window.location.pathname}` 
-            : (savedDeployHost || serverInfo.tunnelRemoteUrl);
-          
-          if (baseHost.includes('?server=')) {
-            targetUrl = baseHost;
-          } else if (baseHost === serverInfo.tunnelRemoteUrl) {
-            targetUrl = serverInfo.tunnelRemoteUrl;
-          } else {
-            targetUrl = `${baseHost.replace(/\/$/, '')}/?server=${encodeURIComponent(serverInfo.tunnelRemoteUrl)}`;
-          }
-        } else if (cfg.hasCustomServer && !isLocalHost) {
-          targetUrl = isStaticHost
-            ? `${window.location.origin}${window.location.pathname}?server=${encodeURIComponent(cfg.httpOrigin)}`
-            : cfg.httpOrigin;
+      if (activeQrTab === 'local') {
+        if (serverInfo && serverInfo.localRemoteUrl) {
+          targetUrl = buildJoinUrl(serverInfo.localRemoteUrl, serverInfo.localRemoteUrl);
         } else {
           targetUrl = getHostJoinUrl();
         }
       } else {
-        if (serverInfo && serverInfo.localRemoteUrl) {
-          targetUrl = serverInfo.localRemoteUrl;
+        // Tunnel (またはクラウドP2P) タブ
+        if (serverInfo && serverInfo.tunnelRemoteUrl) {
+          const savedDeployHost = localStorage.getItem('wss_deploy_host') || '';
+          const baseHost = isStaticHost
+            ? `${window.location.origin}${window.location.pathname}`
+            : (savedDeployHost || serverInfo.tunnelRemoteUrl);
+          targetUrl = buildJoinUrl(baseHost, serverInfo.tunnelRemoteUrl);
+        } else if (cfg.hasCustomServer && !isLocalHost) {
+          const baseHost = isStaticHost
+            ? `${window.location.origin}${window.location.pathname}`
+            : cfg.httpOrigin;
+          targetUrl = buildJoinUrl(baseHost, cfg.httpOrigin);
         } else {
           targetUrl = getHostJoinUrl();
         }
@@ -4086,15 +4148,21 @@
       const cfg = getTargetServerConfig();
       const isStaticHost = checkIsStaticHost();
       const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      const isMobile = isMobileClientContext();
 
-      // 静的ホスト（Vercel）でカスタムサーバーが指定されていない場合はAPI取得をスキップ
-      if (isStaticHost && !cfg.hasCustomServer) {
+      // スマホ側でカスタムサーバー未指定の静的ホスト時はAPI取得をスキップ
+      if (isStaticHost && !cfg.hasCustomServer && isMobile) {
         return;
       }
 
+      // 静的ホストのPC側でカスタムサーバー未指定の場合は、ローカルブリッジ(127.0.0.1:3000)から情報を取得
+      const apiOrigin = (isStaticHost && !cfg.hasCustomServer)
+        ? 'http://127.0.0.1:3000'
+        : cfg.httpOrigin;
+
       // バックエンドAPIから情報取得
       try {
-        const res = await fetch(`${cfg.httpOrigin}/api/info`);
+        const res = await fetch(`${apiOrigin}/api/info`);
         if (res.ok) {
           serverInfo = await res.json();
         }
@@ -4184,14 +4252,25 @@
     // WebSocket 接続 (PINコード認証なし・即時操作可能)
     // --------------------------------------------------------------------------
     let socket = null;
+    let wsKeepAliveTimer = null;
     const menuWsDot = document.getElementById('menuWsDot');
     const remoteWsDot = document.getElementById('remoteWsDot');
+
+    function isMobileClientContext() {
+      const hasRoomQuery = new URLSearchParams(window.location.search).has('room');
+      const isMobileUa = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+      return hasRoomQuery || isMobileUa;
+    }
 
     function connectWebSocket() {
       const cfg = getTargetServerConfig();
       const isStaticHost = checkIsStaticHost();
       // 静的ホスト（Vercel）でカスタムサーバー（?server=）が指定されていない場合はWebSocketを起動しない（P2Pを使用）
       if (isStaticHost && !cfg.hasCustomServer) {
+        return;
+      }
+
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
         return;
       }
 
@@ -4202,21 +4281,31 @@
       }
 
       socket.addEventListener('open', () => {
-        updateWsIndicator(true);
-        const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+        const isClient = isMobileClientContext();
 
         socket.send(JSON.stringify({
           type: 'register',
-          clientType: isLocalHost ? 'pc' : 'mobile'
+          clientType: isClient ? 'mobile' : 'pc'
         }));
+
+        updateWsIndicator(true);
+
         // スマホ側でWebSocketが接続できた場合、WebRTC待機中であっても即時アンロックして操作可能にする
-        if (!isLocalHost) {
+        if (isClient) {
           triggerPairingAnimation();
-          // PCのシステム診断データを事前要求
           try {
             socket.send(JSON.stringify({ type: 'request_system_info' }));
           } catch(e) {}
         }
+
+        // トンネル・モバイル回線でのサイレント切断を防ぐキープアライブ
+        if (wsKeepAliveTimer) clearInterval(wsKeepAliveTimer);
+        wsKeepAliveTimer = setInterval(() => {
+          if (socket && socket.readyState === WebSocket.OPEN) {
+            try { socket.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (e) {}
+          }
+        }, 20000);
+
         requestWakeLock();
       });
 
@@ -4230,9 +4319,21 @@
             serverInfo.hasTunnel = msg.hasTunnel;
             await updateQrDisplay();
           }
-          // PCホスト側でWebSocket経由のリモート操作（リレー）を受信
+          // PCホスト側でWebSocket経由のリモート操作（リレー）を受信（OS操作はサーバー側で実行済みのためskipNative）
           if (isPeerHost && msg) {
-            handleIncomingPeerData(msg);
+            handleIncomingPeerData(msg, { skipNative: !!msg.__fromWsRelay });
+          }
+          // スマホ（クライアント）側で同期状態・カメラ終了を受信
+          if (!isPeerHost && msg) {
+            if (msg.type === 'sync_state') {
+              if (msg.slide) currentSlide = msg.slide;
+              if (typeof msg.isRunning === 'boolean') {
+                if (msg.isRunning && !isTimerRunning) startTimer();
+                else if (!msg.isRunning && isTimerRunning) pauseTimer();
+              }
+            } else if (msg.type === 'camera_closed_by_host') {
+              stopLiveCamera();
+            }
           }
           // スマホ（クライアント）側でPCのシステム診断データを受信
           if (msg && msg.type === 'system_info_data' && msg.payload) {
@@ -4243,6 +4344,10 @@
       });
 
       socket.addEventListener('close', () => {
+        if (wsKeepAliveTimer) {
+          clearInterval(wsKeepAliveTimer);
+          wsKeepAliveTimer = null;
+        }
         updateWsIndicator(false);
         if (!isStaticHost || cfg.hasCustomServer) {
           setTimeout(connectWebSocket, 2000);
@@ -4362,6 +4467,14 @@
 
     // 接続待機＆接続完了ブロッキングオーバーレイの要素取得
     const connBlocker = document.getElementById('connectionBlocker');
+    const btnBlockerClose = document.getElementById('btnBlockerClose');
+    if (btnBlockerClose) {
+      btnBlockerClose.addEventListener('click', () => {
+        clearTimeout(blockerTimeout);
+        if (connBlocker) connBlocker.classList.add('hidden');
+        switchView('viewToolMenu');
+      });
+    }
 
     function isControllerViewActive() {
       const slideView = document.getElementById('viewSlideSwitch');
@@ -4394,11 +4507,12 @@
       }, 2100);
     }
 
-    // スマホとPCのペアリングが成立した瞬間のみに発火させる（ページ初期読込時の誤発火を完全防止）
+    // スマホとPCのペアリングが成立した瞬間のみに発火させる
     function triggerPairingAnimation() {
       const now = Date.now();
-      // ページ読み込み後1.0秒以内の初期化ガード、または直近2.2秒以内の連続発火を抑制
-      if (now - pageLoadTimestamp < 1000) return;
+      const isWaitingBlocker = connBlocker && !connBlocker.classList.contains('hidden') && !connBlocker.classList.contains('state-connected');
+      // 待機ブロッカー表示中（?room=接続直後など）は1秒以内の高速接続でも確実に解除するためスキップしない
+      if (!isWaitingBlocker && now - pageLoadTimestamp < 1000) return;
       if (now - lastPairingAnimTime < 2200) return;
       lastPairingAnimTime = now;
 
@@ -4411,7 +4525,7 @@
       ];
       pills.forEach(p => {
         if (!p) return;
-        p.setAttribute('data-route', 'wifi');
+        p.setAttribute('data-route', currentRouteType || 'wifi');
         p.classList.remove('disconnected');
         p.classList.add('connected');
       });
@@ -4449,10 +4563,15 @@
         }
       });
 
-      // スマホ（リモコン）側で、かつコントローラー画面（スライドやトラックパッド）操作中に未接続になった場合のみブロック
+      // スマホ（リモコン）側の接続待ちブロッカー同期
       const isClientDevice = typeof isPeerHost !== 'undefined' && !isPeerHost;
-      if (connBlocker) {
-        if (!connected && isClientDevice && isControllerViewActive()) {
+      if (connBlocker && isClientDevice) {
+        if (connected) {
+          // 接続完了時に待機スピナーが残っていれば解除アニメーションへ遷移
+          if (!connBlocker.classList.contains('hidden') && !connBlocker.classList.contains('state-connected')) {
+            triggerConnectionAnimation();
+          }
+        } else if (isControllerViewActive()) {
           clearTimeout(blockerTimeout);
           connBlocker.classList.remove('state-connected');
           connBlocker.classList.remove('hidden');
@@ -4586,11 +4705,23 @@
         currentSlide = Math.max(1, currentSlide - 1);
       }
 
-      if (typeof sendPeerMessage === 'function') {
-        sendPeerMessage({ type: 'command', action: action, slide: currentSlide });
+      if (typeof isPeerHost !== 'undefined' && isPeerHost) {
+        // ホストPC側操作時はOSコマンドを1回実行し、接続先へスライド番号を同期
+        sendToNativeServer({ type: 'command', action });
+        if (typeof sendPeerMessage === 'function') {
+          sendPeerMessage({ type: 'sync_state', slide: currentSlide }, { skipSelfNative: true });
+        }
+        return;
       }
 
-      sendToNativeServer({ type: 'command', action });
+      // スマホ側操作時: WebRTCまたはWebSocket経由で1回のみ送信し、未接続時のみHTTP POSTへフォールバック
+      let sent = false;
+      if (typeof sendPeerMessage === 'function') {
+        sent = sendPeerMessage({ type: 'command', action: action, slide: currentSlide });
+      }
+      if (!sent) {
+        sendToNativeServer({ type: 'command', action });
+      }
     }
 
     function bindAction(el, action) {
@@ -4815,7 +4946,7 @@
     const btnHostPrev = document.getElementById('btnHostPrev');
     const btnHostNext = document.getElementById('btnHostNext');
 
-    function sendPeerMessage(msg) {
+    function sendPeerMessage(msg, options = {}) {
       let sent = false;
       if (isPeerHost) {
         peerConnections.forEach(c => {
@@ -4830,7 +4961,9 @@
       }
 
       // WebRTCが未開通または遮断されている場合、WebSocket経由で直接リレー送信
-      if (!sent && socket && socket.readyState === WebSocket.OPEN) {
+      // （PCホストからは通知/同期系メッセージのみリレーし、コマンドのループ送信を防止）
+      const isRelayableFromHost = msg && (msg.type === 'sync_state' || msg.type === 'system_info_data' || msg.type === 'camera_closed_by_host');
+      if (!sent && socket && socket.readyState === WebSocket.OPEN && (!isPeerHost || isRelayableFromHost)) {
         try {
           const payload = typeof msg === 'string' ? msg : JSON.stringify(msg);
           socket.send(payload);
@@ -4838,8 +4971,8 @@
         } catch (e) {}
       }
 
-      // ホスト側自身での操作実行（Native Server直結）
-      if (isPeerHost) {
+      // ホスト側自身での操作実行（明示的にスキップ指定がない操作系メッセージのみ）
+      if (isPeerHost && !options.skipSelfNative && !isRelayableFromHost) {
         sendToNativeServer(msg);
       }
 
@@ -4870,8 +5003,12 @@
         isPeerHost = false;
         peerRoomId = queryRoom;
         if (connBlocker) {
-          connBlocker.classList.remove('hidden');
-          connBlocker.classList.remove('state-connected');
+          // 既にWebSocket接続済みでなければ待機スピナーを表示
+          const isWsAlreadyOpen = socket && socket.readyState === WebSocket.OPEN;
+          if (!isWsAlreadyOpen) {
+            connBlocker.classList.remove('hidden');
+            connBlocker.classList.remove('state-connected');
+          }
         }
         initClientPeer(queryRoom);
       } else if (!isMobile) {
@@ -4891,7 +5028,7 @@
     }
 
     // --------------------------------------------------------------------------
-    // WebRTC PeerJS 設定 (Google公開STUNサーバーによる高信頼P2P直結)
+    // WebRTC PeerJS 設定 (Google / Cloudflare STUNサーバーによるP2P直結)
     // --------------------------------------------------------------------------
     const PEER_CONFIG = {
       debug: 1,
@@ -4900,17 +5037,20 @@
           { urls: 'stun:stun.l.google.com:19302' },
           { urls: 'stun:stun1.l.google.com:19302' },
           { urls: 'stun:stun2.l.google.com:19302' },
-          { urls: 'stun:stun3.l.google.com:19302' },
-          { urls: 'stun:stun4.l.google.com:19302' }
+          { urls: 'stun:stun.cloudflare.com:3478' }
         ],
         iceCandidatePoolSize: 10
       }
     };
 
+    let hostPeerRetryCount = 0;
     // ホスト（PC側）の初期化
     function initHostPeer() {
+      if (peer && !peer.destroyed) {
+        try { peer.destroy(); } catch (e) {}
+      }
       const generateId = () => 'mt' + Math.random().toString(36).substring(2, 8);
-      const shortId = generateId();
+      const shortId = peerRoomId || generateId();
       peerRoomId = shortId;
 
       try {
@@ -4921,6 +5061,7 @@
 
       peer.on('open', async (id) => {
         peerRoomId = id;
+        hostPeerRetryCount = 0;
         console.log('[WebRTC Host] ルーム開設完了:', id);
         updateQrDisplay();
       });
@@ -4956,10 +5097,22 @@
         });
       });
 
+      // シグナリングサーバーとの一時切断時は自動再接続
+      peer.on('disconnected', () => {
+        if (peer && !peer.destroyed) {
+          try { peer.reconnect(); } catch (e) {}
+        }
+      });
+
       peer.on('error', (err) => {
         console.warn('Peer host error:', err);
         if (err.type === 'unavailable-id') {
+          peerRoomId = '';
           setTimeout(initHostPeer, 500);
+        } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+          hostPeerRetryCount++;
+          const wait = Math.min(15000, 2000 * hostPeerRetryCount);
+          setTimeout(initHostPeer, wait);
         }
       });
 
@@ -4989,84 +5142,153 @@
 
     // クライアント（スマホ側）の初期化
     let targetHostPeerId = null;
+    let clientPeerAttempts = 0;
+    let clientConnectTimer = null;
+
+    function connectToHostPeer(hostId) {
+      if (!peer || peer.destroyed || !peer.open) return;
+      if (peerConn && peerConn.open) return;
+
+      console.log('[WebRTC Client] ホスト接続開始:', hostId);
+      const conn = peer.connect(hostId, { reliable: true });
+      peerConn = conn;
+
+      clearTimeout(clientConnectTimer);
+      clientConnectTimer = setTimeout(() => {
+        if (!conn.open && clientPeerAttempts < 3) {
+          clientPeerAttempts++;
+          console.warn('[WebRTC Client] 接続タイムアウト。再試行します:', clientPeerAttempts);
+          try { conn.close(); } catch (e) {}
+          connectToHostPeer(hostId);
+        }
+      }, 5000);
+
+      conn.on('open', () => {
+        clearTimeout(clientConnectTimer);
+        clientPeerAttempts = 0;
+        console.log('[WebRTC Client] ホストとP2P接続確立！');
+        updateWsIndicator(true);
+        triggerPairingAnimation();
+        if (navigator.vibrate) try { navigator.vibrate([60, 40, 60]); } catch(e) {}
+      });
+
+      conn.on('data', (data) => {
+        if (data && data.type === 'sync_state') {
+          if (data.slide) currentSlide = data.slide;
+          if (typeof data.isRunning === 'boolean') {
+            if (data.isRunning && !isTimerRunning) startTimer();
+            else if (!data.isRunning && isTimerRunning) pauseTimer();
+          }
+        } else if (data && data.type === 'system_info_data') {
+          lastHostSystemData = data.payload;
+          renderSystemInfo(data.payload);
+        }
+      });
+
+      conn.on('close', () => {
+        clearTimeout(clientConnectTimer);
+        updateWsIndicator(false);
+      });
+
+      conn.on('error', (err) => {
+        console.warn('[WebRTC Client] DataConnection error:', err);
+      });
+    }
+
     function initClientPeer(targetHostId) {
       targetHostPeerId = targetHostId;
+      clientPeerAttempts = 0;
+      if (peer && !peer.destroyed) {
+        try { peer.destroy(); } catch (e) {}
+      }
       peer = new Peer(PEER_CONFIG);
 
       peer.on('open', () => {
-        console.log('[WebRTC Client] ホスト接続開始:', targetHostId);
-        const conn = peer.connect(targetHostId, { reliable: true });
-        peerConn = conn;
+        connectToHostPeer(targetHostId);
+      });
 
-        conn.on('open', () => {
-          console.log('[WebRTC Client] ホストとP2P接続確立！');
-          updateWsIndicator(true);
-          triggerPairingAnimation();
-          if (navigator.vibrate) try { navigator.vibrate([60, 40, 60]); } catch(e) {}
-        });
-
-        conn.on('data', (data) => {
-          if (data && data.type === 'sync_state') {
-            if (data.slide) currentSlide = data.slide;
-            if (typeof data.isRunning === 'boolean') {
-              if (data.isRunning && !isTimerRunning) startTimer();
-              else if (!data.isRunning && isTimerRunning) pauseTimer();
-            }
-          } else if (data && data.type === 'system_info_data') {
-            lastHostSystemData = data.payload;
-            renderSystemInfo(data.payload);
-          }
-        });
-
-        conn.on('close', () => {
-          updateWsIndicator(false);
-        });
+      peer.on('disconnected', () => {
+        if (peer && !peer.destroyed) {
+          try { peer.reconnect(); } catch (e) {}
+        }
       });
 
       peer.on('error', (err) => {
         console.warn('Peer client error:', err);
+        if ((err.type === 'peer-unavailable' || err.type === 'network') && clientPeerAttempts < 3) {
+          clientPeerAttempts++;
+          setTimeout(() => {
+            if (peer && peer.open) connectToHostPeer(targetHostId);
+          }, 2500);
+        }
       });
     }
 
     // --------------------------------------------------------------------------
-    // Native OS Server 通信管理 (Win32 Native API 物理操作直結)
+    // Native OS Server 通信管理 (ローカルPCバックエンド直結ブリッジ)
     // --------------------------------------------------------------------------
     let nativeWs = null;
     let isConnectingNativeWs = false;
+    let nativeWsRetryCount = 0;
+
+    function shouldUseDedicatedNativeBridge() {
+      if (isMobileClientContext()) return false;
+      const cfg = getTargetServerConfig();
+      const isStaticHost = checkIsStaticHost();
+      // 既に汎用WebSocket(socket)で同一サーバー/カスタムサーバーへ接続する場合は重複接続しない
+      if (!isStaticHost || cfg.hasCustomServer) return false;
+      return true;
+    }
 
     function connectNativeServer() {
+      if (!shouldUseDedicatedNativeBridge()) return;
       if (isConnectingNativeWs) return;
       if (nativeWs && (nativeWs.readyState === WebSocket.OPEN || nativeWs.readyState === WebSocket.CONNECTING)) {
         return;
       }
       isConnectingNativeWs = true;
 
-      const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-      const isHttps = window.location.protocol === 'https:';
-      const primaryWsUrl = `${isHttps ? 'wss:' : 'ws:'}//${window.location.host}`;
-      const fallbackWsUrl = 'ws://127.0.0.1:3000';
-
-      const targetUrl = isLocalHost ? primaryWsUrl : (checkIsStaticHost() ? fallbackWsUrl : primaryWsUrl);
+      const targetUrl = 'ws://127.0.0.1:3000';
 
       try {
         nativeWs = new WebSocket(targetUrl);
       } catch (err) {
         isConnectingNativeWs = false;
-        setTimeout(connectNativeServer, 2000);
+        nativeWsRetryCount++;
+        setTimeout(connectNativeServer, Math.min(15000, 3000 * nativeWsRetryCount));
         return;
       }
 
       nativeWs.addEventListener('open', () => {
         isConnectingNativeWs = false;
+        nativeWsRetryCount = 0;
         nativeWs.send(JSON.stringify({ type: 'register', clientType: 'pc_host' }));
         updateWsIndicator(true);
+        // 接続確立時にトンネル情報等を最新化
+        loadServerInfo();
+      });
+
+      nativeWs.addEventListener('message', async (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'tunnel_update') {
+            if (!serverInfo) serverInfo = {};
+            serverInfo.tunnelRemoteUrl = msg.tunnelRemoteUrl;
+            serverInfo.hasTunnel = msg.hasTunnel;
+            await updateQrDisplay();
+          }
+          if (isPeerHost && msg) {
+            handleIncomingPeerData(msg, { skipNative: !!msg.__fromWsRelay });
+          }
+        } catch (e) {}
       });
 
       nativeWs.addEventListener('close', () => {
         isConnectingNativeWs = false;
         nativeWs = null;
         updateWsIndicator(false);
-        setTimeout(connectNativeServer, 2000);
+        nativeWsRetryCount++;
+        setTimeout(connectNativeServer, Math.min(15000, 3000 * nativeWsRetryCount));
       });
 
       nativeWs.addEventListener('error', () => {
@@ -5088,28 +5310,35 @@
         sent = true;
       }
 
-      // 3. HTTP POST フォールバック (command/clipboard/key のみ。高頻度マウス移動では絶対にfetchしない！)
+      // 3. HTTP POST フォールバック (command/clipboard/key のみ。高頻度マウス移動では絶対にfetchしない)
       const isMouseStream = payload && (payload.type === 'mouse_move' || payload.type === 'mouse_scroll');
       if (!isMouseStream && !sent) {
-        try {
-          fetch('http://127.0.0.1:3000/api/native', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: msg,
-            mode: 'cors'
-          }).catch(() => {});
-        } catch (e) {}
+        const cfg = getTargetServerConfig();
+        const postTarget = cfg.hasCustomServer
+          ? `${cfg.httpOrigin}/api/native`
+          : (!isMobileClientContext() ? 'http://127.0.0.1:3000/api/native' : '');
+        if (postTarget) {
+          try {
+            fetch(postTarget, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: msg,
+              mode: 'cors'
+            }).catch(() => {});
+          } catch (e) {}
+        }
       }
 
-      if (!sent && (!nativeWs || nativeWs.readyState !== WebSocket.CONNECTING)) {
+      if (!sent && shouldUseDedicatedNativeBridge() && (!nativeWs || nativeWs.readyState !== WebSocket.CONNECTING)) {
         connectNativeServer();
       }
       return sent;
     }
 
-    // ホスト側でのコマンド・マウス操作受信処理 (Win32 Native API へ完全直結)
-    function handleIncomingPeerData(data) {
+    // ホスト側でのコマンド・マウス操作受信処理
+    function handleIncomingPeerData(data, options = {}) {
       if (!data) return;
+      const skipNative = !!(options.skipNative || data.__fromWsRelay);
 
       // 1. スライド操作コマンド (OSの最前面PowerPoint / Googleスライド / PDF送り)
       if (data.type === 'command') {
@@ -5119,24 +5348,23 @@
           currentSlide = Math.max(1, currentSlide - 1);
         }
         updateHostDisplay();
-        sendPeerMessage({ type: 'sync_state', slide: currentSlide });
+        sendPeerMessage({ type: 'sync_state', slide: currentSlide }, { skipSelfNative: true });
 
-        // Win32 Nativeキーストローク（keybd_event）を確実に実行
-        sendToNativeServer(data);
+        if (!skipNative) sendToNativeServer(data);
       }
-      // 2. OS物理マウスカーソル移動 (Win32 mouse_event 直結)
+      // 2. OS物理マウスカーソル移動
       else if (data.type === 'mouse_move') {
-        sendToNativeServer(data);
+        if (!skipNative) sendToNativeServer(data);
       }
-      // 3. マウスクリック (Win32 mouse_event 直結)
+      // 3. マウスクリック
       else if (data.type === 'mouse_click') {
-        sendToNativeServer(data);
+        if (!skipNative) sendToNativeServer(data);
       }
       // 4. マウスドラッグ・スクロール・クリップボード・キーボード
       else if (data.type === 'mouse_scroll' || data.type === 'mouse_drag' || 
                  data.type === 'clipboard' || data.type === 'keyboard_text' || 
                  data.type === 'keyboard_key') {
-        sendToNativeServer(data);
+        if (!skipNative) sendToNativeServer(data);
       }
       // 5. ライブカメラ制御
       else if (data.type === 'camera_start') {
@@ -5155,7 +5383,7 @@
       // 6. システム診断情報のリクエスト受信 (スマホからの要求に応えてPCのスペックを返信)
       else if (data.type === 'request_system_info') {
         collectSystemDiagnostics().then(sysData => {
-          sendPeerMessage({ type: 'system_info_data', payload: sysData });
+          sendPeerMessage({ type: 'system_info_data', payload: sysData }, { skipSelfNative: true });
         });
       }
 
@@ -5175,7 +5403,7 @@
       btnHostPrev.addEventListener('click', () => {
         currentSlide = Math.max(1, currentSlide - 1);
         updateHostDisplay();
-        sendPeerMessage({ type: 'sync_state', slide: currentSlide });
+        sendPeerMessage({ type: 'sync_state', slide: currentSlide }, { skipSelfNative: true });
         sendToNativeServer({ type: 'command', action: 'prev' });
       });
     }
@@ -5183,7 +5411,7 @@
       btnHostNext.addEventListener('click', () => {
         currentSlide++;
         updateHostDisplay();
-        sendPeerMessage({ type: 'sync_state', slide: currentSlide });
+        sendPeerMessage({ type: 'sync_state', slide: currentSlide }, { skipSelfNative: true });
         sendToNativeServer({ type: 'command', action: 'next' });
       });
     }
@@ -5199,6 +5427,13 @@
         if (serverInfo && serverInfo.hasTunnel) clearInterval(infoInterval);
       }, 2000);
       connectWebSocket();
+    } else if (!isMobileClientContext()) {
+      // 静的ホスト上のPC表示時でも、ローカルサーバー(127.0.0.1:3000)のトンネルURLを取得してQRへ付与する
+      loadServerInfo();
+      const infoInterval = setInterval(async () => {
+        await loadServerInfo();
+        if (serverInfo && serverInfo.hasTunnel) clearInterval(infoInterval);
+      }, 2000);
     }
     connectNativeServer();
     initWebRTCPeer();

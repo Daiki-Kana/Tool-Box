@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# WebSlideSwitch - KDE / Linux タスクバー（システムトレイ）常駐アプリ
+# バックグラウンドで server.js を管理し、QRコードと接続状況のみを最小表示
+# ==============================================================================
+
+import base64
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+from PySide6 import QtCore, QtGui, QtSvg, QtWidgets
+
+BASE_DIR = Path(__file__).resolve().parent
+PORT = int(os.environ.get("PORT", "3000"))
+API_BASE = f"http://127.0.0.1:{PORT}"
+LOG_PATH = Path("/tmp/webslideswitch.log")
+
+# モノトーン・アイコンファースト用 SVG 定義
+SVG_CLOSE = """<svg viewBox="0 0 24 24" fill="none" stroke="COLOR" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"""
+SVG_CLOUD = """<svg viewBox="0 0 24 24" fill="none" stroke="COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>"""
+SVG_WIFI = """<svg viewBox="0 0 24 24" fill="none" stroke="COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>"""
+SVG_REFRESH = """<svg viewBox="0 0 24 24" fill="none" stroke="COLOR" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>"""
+SVG_COPY = """<svg viewBox="0 0 24 24" fill="none" stroke="COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>"""
+SVG_CHECK = """<svg viewBox="0 0 24 24" fill="none" stroke="COLOR" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"""
+SVG_PHONE = """<svg viewBox="0 0 24 24" fill="none" stroke="COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>"""
+
+
+def render_svg_icon(svg_template: str, color: str, size: int = 18) -> QtGui.QIcon:
+    """SVG文字列を指定色・サイズでQIconへレンダリング"""
+    svg_bytes = svg_template.replace("COLOR", color).encode("utf-8")
+    renderer = QtSvg.QSvgRenderer(QtCore.QByteArray(svg_bytes))
+    pixmap = QtGui.QPixmap(size, size)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(pixmap)
+    renderer.render(painter)
+    painter.end()
+    return QtGui.QIcon(pixmap)
+
+
+def create_tray_icon(connected: bool, server_ready: bool) -> QtGui.QIcon:
+    """タスクバー用のミニマルなQR/接続アイコンを動的生成"""
+    size = 64
+    pixmap = QtGui.QPixmap(size, size)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    p = QtGui.QPainter(pixmap)
+    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+
+    # 背景プレート（黒またはダークグレー）
+    bg = QtGui.QColor("#111113") if server_ready else QtGui.QColor("#52525B")
+    p.setPen(QtCore.Qt.PenStyle.NoPen)
+    p.setBrush(bg)
+    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+
+    # ミニマルなQRシンボル（3隅のドット＋右下ブロック）
+    fg = QtGui.QColor("#FFFFFF")
+    p.setBrush(fg)
+    p.drawRoundedRect(14, 14, 14, 14, 3, 3)
+    p.drawRoundedRect(36, 14, 14, 14, 3, 3)
+    p.drawRoundedRect(14, 36, 14, 14, 3, 3)
+    p.drawRoundedRect(36, 36, 6, 6, 1.5, 1.5)
+
+    # 接続状態インジケーター（スマホ接続中は緑ドット）
+    dot_color = QtGui.QColor("#22C55E") if connected else QtGui.QColor("#A1A1AA")
+    p.setBrush(dot_color)
+    p.drawEllipse(42, 42, 12, 12)
+    p.end()
+    return QtGui.QIcon(pixmap)
+
+
+class ServerPoller(QtCore.QObject):
+    """UIスレッドをブロックせずにバックエンド状態を定期取得するワーカー"""
+    info_updated = QtCore.Signal(dict)
+    tunnel_refreshed = QtCore.Signal(dict)
+
+    def __init__(self):
+        super().__init__()
+        self._busy = False
+
+    def fetch_info(self):
+        if self._busy:
+            return
+        self._busy = True
+
+        def _worker():
+            try:
+                req = urllib.request.Request(f"{API_BASE}/api/info", method="GET")
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    data["_online"] = True
+                    self.info_updated.emit(data)
+            except Exception:
+                self.info_updated.emit({"_online": False})
+            finally:
+                self._busy = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def refresh_tunnel(self):
+        def _worker():
+            try:
+                req = urllib.request.Request(f"{API_BASE}/api/refresh-tunnel", method="POST")
+                with urllib.request.urlopen(req, timeout=25.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    self.tunnel_refreshed.emit(data)
+            except Exception:
+                self.tunnel_refreshed.emit({})
+            finally:
+                self.fetch_info()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+class TrayPopupWindow(QtWidgets.QWidget):
+    """QRコードと接続状況のみを表示する完全ボーダーレス小窓"""
+
+    def __init__(self, poller: ServerPoller):
+        super().__init__()
+        self.poller = poller
+        self.active_tab = "tunnel"
+        self.latest_info = {}
+
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(308)
+
+        self._build_ui()
+
+    def _build_ui(self):
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+
+        self.card = QtWidgets.QFrame()
+        self.card.setObjectName("MainCard")
+        shadow = QtWidgets.QGraphicsDropShadowEffect(self.card)
+        shadow.setBlurRadius(24)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QtGui.QColor(0, 0, 0, 45))
+        self.card.setGraphicsEffect(shadow)
+
+        layout = QtWidgets.QVBoxLayout(self.card)
+        layout.setContentsMargins(18, 16, 18, 18)
+        layout.setSpacing(14)
+
+        # 1. 上部ヘッダ（接続状況ピル ＋ 閉じるボタン）
+        head = QtWidgets.QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+
+        self.status_pill = QtWidgets.QFrame()
+        self.status_pill.setObjectName("StatusPill")
+        pill_layout = QtWidgets.QHBoxLayout(self.status_pill)
+        pill_layout.setContentsMargins(10, 6, 12, 6)
+        pill_layout.setSpacing(7)
+
+        self.status_dot = QtWidgets.QLabel()
+        self.status_dot.setFixedSize(8, 8)
+        self.status_dot.setStyleSheet("background: #A1A1AA; border-radius: 4px; border: none;")
+
+        self.phone_icon = QtWidgets.QLabel()
+        self.phone_icon.setPixmap(render_svg_icon(SVG_PHONE, "#18181B", 15).pixmap(15, 15))
+        self.phone_icon.setStyleSheet("background: transparent; border: none;")
+
+        self.status_label = QtWidgets.QLabel("Waiting")
+        self.status_label.setStyleSheet("color: #18181B; font-size: 12px; font-weight: 600; background: transparent; border: none;")
+
+        pill_layout.addWidget(self.status_dot)
+        pill_layout.addWidget(self.phone_icon)
+        pill_layout.addWidget(self.status_label)
+
+        self.btn_close = QtWidgets.QPushButton()
+        self.btn_close.setObjectName("IconBtn")
+        self.btn_close.setFixedSize(32, 32)
+        self.btn_close.setIcon(render_svg_icon(SVG_CLOSE, "#18181B", 16))
+        self.btn_close.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_close.clicked.connect(self.hide)
+
+        head.addWidget(self.status_pill)
+        head.addStretch()
+        head.addWidget(self.btn_close)
+        layout.addLayout(head)
+
+        # 2. 接続経路タブ（Cloud Tunnel / Local Wi-Fi）
+        tab_bar = QtWidgets.QFrame()
+        tab_bar.setObjectName("TabBar")
+        tab_layout = QtWidgets.QHBoxLayout(tab_bar)
+        tab_layout.setContentsMargins(4, 4, 4, 4)
+        tab_layout.setSpacing(4)
+
+        self.btn_tab_tunnel = QtWidgets.QPushButton()
+        self.btn_tab_tunnel.setObjectName("TabBtn")
+        self.btn_tab_tunnel.setFixedHeight(34)
+        self.btn_tab_tunnel.setCheckable(True)
+        self.btn_tab_tunnel.setChecked(True)
+        self.btn_tab_tunnel.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_tab_tunnel.clicked.connect(lambda: self.set_tab("tunnel"))
+
+        self.btn_tab_local = QtWidgets.QPushButton()
+        self.btn_tab_local.setObjectName("TabBtn")
+        self.btn_tab_local.setFixedHeight(34)
+        self.btn_tab_local.setCheckable(True)
+        self.btn_tab_local.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_tab_local.clicked.connect(lambda: self.set_tab("local"))
+
+        tab_layout.addWidget(self.btn_tab_tunnel)
+        tab_layout.addWidget(self.btn_tab_local)
+        layout.addWidget(tab_bar)
+
+        # 3. QR コード表示エリア
+        qr_wrap = QtWidgets.QFrame()
+        qr_wrap.setObjectName("QrWrap")
+        qr_layout = QtWidgets.QVBoxLayout(qr_wrap)
+        qr_layout.setContentsMargins(12, 12, 12, 12)
+        qr_layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+
+        self.qr_label = QtWidgets.QLabel("...")
+        self.qr_label.setFixedSize(210, 210)
+        self.qr_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.qr_label.setStyleSheet("color: #71717A; font-size: 13px; background: #FFFFFF; border: none;")
+        qr_layout.addWidget(self.qr_label)
+        layout.addWidget(qr_wrap)
+
+        # 4. 下部 URL ＆ アクションバー
+        url_bar = QtWidgets.QFrame()
+        url_bar.setObjectName("UrlBar")
+        url_layout = QtWidgets.QHBoxLayout(url_bar)
+        url_layout.setContentsMargins(10, 4, 4, 4)
+        url_layout.setSpacing(4)
+
+        self.url_label = QtWidgets.QLabel("--")
+        self.url_label.setStyleSheet("color: #18181B; font-family: monospace; font-size: 11px; background: transparent; border: none;")
+        self.url_label.setMinimumWidth(140)
+
+        self.btn_refresh = QtWidgets.QPushButton()
+        self.btn_refresh.setObjectName("IconBtn")
+        self.btn_refresh.setFixedSize(30, 30)
+        self.btn_refresh.setIcon(render_svg_icon(SVG_REFRESH, "#18181B", 14))
+        self.btn_refresh.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh.clicked.connect(self._on_refresh_clicked)
+
+        self.btn_copy = QtWidgets.QPushButton()
+        self.btn_copy.setObjectName("IconBtn")
+        self.btn_copy.setFixedSize(30, 30)
+        self.btn_copy.setIcon(render_svg_icon(SVG_COPY, "#18181B", 14))
+        self.btn_copy.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_copy.clicked.connect(self._on_copy_clicked)
+
+        url_layout.addWidget(self.url_label, 1)
+        url_layout.addWidget(self.btn_refresh)
+        url_layout.addWidget(self.btn_copy)
+        layout.addWidget(url_bar)
+
+        outer.addWidget(self.card)
+
+        # 完全ボーダーレス＆モノトーンスタイル
+        self.setStyleSheet("""
+            #MainCard {
+                background: #FFFFFF;
+                border: none;
+                border-radius: 20px;
+            }
+            #StatusPill {
+                background: #F4F4F5;
+                border: none;
+                border-radius: 14px;
+            }
+            #TabBar {
+                background: #F4F4F5;
+                border: none;
+                border-radius: 12px;
+            }
+            #TabBtn {
+                background: transparent;
+                border: none;
+                border-radius: 9px;
+            }
+            #TabBtn:checked {
+                background: #18181B;
+            }
+            #QrWrap {
+                background: #FFFFFF;
+                border: none;
+                border-radius: 14px;
+            }
+            #UrlBar {
+                background: #F4F4F5;
+                border: none;
+                border-radius: 10px;
+            }
+            #IconBtn {
+                background: transparent;
+                border: none;
+                border-radius: 8px;
+            }
+            #IconBtn:hover {
+                background: #E4E4E7;
+            }
+        """)
+        self._update_tab_icons()
+
+    def _update_tab_icons(self):
+        tunnel_active = self.active_tab == "tunnel"
+        self.btn_tab_tunnel.setChecked(tunnel_active)
+        self.btn_tab_local.setChecked(not tunnel_active)
+        self.btn_tab_tunnel.setIcon(render_svg_icon(SVG_CLOUD, "#FFFFFF" if tunnel_active else "#71717A", 17))
+        self.btn_tab_local.setIcon(render_svg_icon(SVG_WIFI, "#FFFFFF" if not tunnel_active else "#71717A", 17))
+
+    def set_tab(self, tab: str):
+        self.active_tab = "local" if tab == "local" else "tunnel"
+        self._update_tab_icons()
+        self.render_info()
+
+    def _on_refresh_clicked(self):
+        self.btn_refresh.setEnabled(False)
+        self.qr_label.setPixmap(QtGui.QPixmap())
+        self.qr_label.setText("...")
+        self.poller.refresh_tunnel()
+        QtCore.QTimer.singleShot(3000, lambda: self.btn_refresh.setEnabled(True))
+
+    def _on_copy_clicked(self):
+        url = self._current_url()
+        if not url:
+            return
+        QtWidgets.QApplication.clipboard().setText(url)
+        self.btn_copy.setIcon(render_svg_icon(SVG_CHECK, "#16A34A", 15))
+        QtCore.QTimer.singleShot(1400, lambda: self.btn_copy.setIcon(render_svg_icon(SVG_COPY, "#18181B", 14)))
+
+    def _current_url(self) -> str:
+        if not self.latest_info.get("_online"):
+            return ""
+        if self.active_tab == "tunnel":
+            return self.latest_info.get("tunnelRemoteUrl") or self.latest_info.get("localRemoteUrl") or ""
+        return self.latest_info.get("localRemoteUrl") or ""
+
+    def update_info(self, info: dict):
+        self.latest_info = info
+        self.render_info()
+
+    def render_info(self):
+        online = bool(self.latest_info.get("_online"))
+        if not online:
+            self.status_dot.setStyleSheet("background: #A1A1AA; border-radius: 4px; border: none;")
+            self.status_label.setText("Offline")
+            self.qr_label.setPixmap(QtGui.QPixmap())
+            self.qr_label.setText("Starting...")
+            self.url_label.setText("--")
+            return
+
+        mobile_count = int(self.latest_info.get("mobileCount") or 0)
+        if mobile_count > 0:
+            self.status_dot.setStyleSheet("background: #22C55E; border-radius: 4px; border: none;")
+            self.status_label.setText(f"Connected ({mobile_count})")
+        else:
+            self.status_dot.setStyleSheet("background: #18181B; border-radius: 4px; border: none;")
+            self.status_label.setText("Waiting")
+
+        if self.active_tab == "tunnel":
+            qr_data_url = self.latest_info.get("tunnelQrDataUrl") or ""
+            url = self.latest_info.get("tunnelRemoteUrl") or ""
+            if not qr_data_url:
+                # トンネル取得中
+                self.qr_label.setPixmap(QtGui.QPixmap())
+                self.qr_label.setText("Connecting Tunnel...")
+                self.url_label.setText(self.latest_info.get("localRemoteUrl") or "--")
+                return
+        else:
+            qr_data_url = self.latest_info.get("localQrDataUrl") or ""
+            url = self.latest_info.get("localRemoteUrl") or ""
+
+        metrics = self.url_label.fontMetrics()
+        self.url_label.setText(metrics.elidedText(url or "--", QtCore.Qt.TextElideMode.ElideMiddle, 175))
+
+        if qr_data_url.startswith("data:image/png;base64,"):
+            b64 = qr_data_url.split(",", 1)[1]
+            pixmap = QtGui.QPixmap()
+            if pixmap.loadFromData(base64.b64decode(b64), "PNG"):
+                scaled = pixmap.scaled(
+                    210, 210,
+                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                    QtCore.Qt.TransformationMode.SmoothTransformation,
+                )
+                self.qr_label.setPixmap(scaled)
+
+    def show_near_cursor_or_corner(self):
+        screen = QtGui.QGuiApplication.screenAt(QtGui.QCursor.pos()) or QtGui.QGuiApplication.primaryScreen()
+        geo = screen.availableGeometry()
+        self.adjustSize()
+        pos = QtGui.QCursor.pos()
+        # トレイアイコン付近に収まるよう位置補正
+        x = min(max(geo.left() + 12, pos.x() - self.width() // 2), geo.right() - self.width() - 12)
+        y = geo.bottom() - self.height() - 12 if pos.y() > geo.center().y() else geo.top() + 12
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent):
+        if event.key() == QtCore.Qt.Key.Key_Escape:
+            self.hide()
+        else:
+            super().keyPressEvent(event)
+
+
+class WebSlideSwitchTrayApp:
+    """バックエンドサーバー管理とタスクバー常駐アイコンを統括"""
+
+    def __init__(self, app: QtWidgets.QApplication):
+        self.app = app
+        self.app.setQuitOnLastWindowClosed(False)
+        self.server_proc = None
+
+        self.poller = ServerPoller()
+        self.popup = TrayPopupWindow(self.poller)
+
+        self.tray = QtWidgets.QSystemTrayIcon(create_tray_icon(False, False), self.app)
+        self.tray.setToolTip("WebSlideSwitch: Starting")
+
+        menu = QtWidgets.QMenu()
+        act_show = menu.addAction("QR / Status")
+        act_refresh = menu.addAction("Refresh Tunnel")
+        act_web = menu.addAction("Open Browser")
+        menu.addSeparator()
+        act_quit = menu.addAction("Quit")
+
+        act_show.triggered.connect(self.toggle_popup)
+        act_refresh.triggered.connect(self.poller.refresh_tunnel)
+        act_web.triggered.connect(lambda: webbrowser.open(f"http://localhost:{PORT}"))
+        act_quit.triggered.connect(self.quit_app)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+        self.poller.info_updated.connect(self._on_info_updated)
+        self.app.aboutToQuit.connect(self._stop_server)
+
+        self._ensure_server_running()
+
+        self.timer = QtCore.QTimer(self.app)
+        self.timer.timeout.connect(self.poller.fetch_info)
+        self.timer.start(2000)
+        self.poller.fetch_info()
+
+    def _is_server_alive(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"{API_BASE}/api/info", timeout=1.0) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def _ensure_server_running(self):
+        if self._is_server_alive():
+            return
+        log_fp = open(LOG_PATH, "ab")
+        self.server_proc = subprocess.Popen(
+            ["node", str(BASE_DIR / "server.js")],
+            cwd=str(BASE_DIR),
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    def _stop_server(self):
+        if self.server_proc and self.server_proc.poll() is None:
+            try:
+                os.killpg(self.server_proc.pid, signal.SIGTERM)
+            except Exception:
+                try:
+                    self.server_proc.terminate()
+                except Exception:
+                    pass
+
+    def _on_tray_activated(self, reason):
+        if reason in (
+            QtWidgets.QSystemTrayIcon.ActivationReason.Trigger,
+            QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.toggle_popup()
+
+    def toggle_popup(self):
+        if self.popup.isVisible():
+            self.popup.hide()
+        else:
+            self.poller.fetch_info()
+            self.popup.show_near_cursor_or_corner()
+
+    def _on_info_updated(self, info: dict):
+        online = bool(info.get("_online"))
+        mobile_count = int(info.get("mobileCount") or 0)
+        self.tray.setIcon(create_tray_icon(mobile_count > 0, online))
+        if not online:
+            self.tray.setToolTip("WebSlideSwitch: Starting...")
+        elif mobile_count > 0:
+            self.tray.setToolTip(f"WebSlideSwitch: Connected ({mobile_count})")
+        else:
+            self.tray.setToolTip("WebSlideSwitch: Waiting")
+        self.popup.update_info(info)
+
+    def quit_app(self):
+        self.timer.stop()
+        self._stop_server()
+        self.tray.hide()
+        self.app.quit()
+
+
+def main():
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName("WebSlideSwitch")
+    tray_app = WebSlideSwitchTrayApp(app)
+
+    def handle_sig(_sig, _frame):
+        tray_app.quit_app()
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
+

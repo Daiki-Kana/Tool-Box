@@ -4,3 +4,5 @@ public/app.js
 *.log
 .DS_Store
 Thumbs.db
+.vercel
+.env*

@@ -21,76 +21,184 @@ const PORT = process.env.PORT || 3000;
 // PINコード認証は無効化（即時接続・操作許可）
 
 // ------------------------------------------------------------------------------
-// 1. Windows Native キーストローク送信管理 (user32.dll keybd_event)
+// 1. OS別 ネイティブ キーストローク / マウス送信管理 (Windows & Linux対応)
 // ------------------------------------------------------------------------------
-let psProcess = null;
+const IS_WIN = process.platform === 'win32';
+const IS_LINUX = process.platform === 'linux';
+const { execFileSync } = require('child_process');
+
+let engineProcess = null;
+let engineMode = null; // 'windows' | 'linux_uinput' | 'linux_cli' | null
 let isKeyEngineReady = false;
+let linuxInputTool = null; // 'ydotool' | 'wtype' | 'xdotool' | null
 
-// 仮想キーコード (Virtual Key Codes)
-const KEY_CODES = {
-  next: '0x27',  // VK_RIGHT (右矢印キー -> Googleスライド「進む」)
-  prev: '0x25',  // VK_LEFT  (左矢印キー -> Googleスライド「戻る」)
-  black: '0x42', // VK_B     (Bキー -> プレゼン暗転)
-  white: '0x57'  // VK_W     (Wキー -> プレゼン白転)
-};
-
-function initNativeKeyEngine() {
-  const scriptPath = path.join(__dirname, 'native_keys.ps1');
-
+// Linux環境で /dev/uinput に書き込み可能か確認
+function canUseLinuxUInput() {
+  if (!IS_LINUX) return false;
   try {
-    psProcess = spawn('powershell', [
-      '-NoProfile',
-      '-ExecutionPolicy', 'Bypass',
-      '-File', scriptPath
-    ], {
+    fs.accessSync('/dev/uinput', fs.constants.W_OK);
+    execFileSync('which', ['python3'], { stdio: 'ignore' });
+    return fs.existsSync(path.join(__dirname, 'native_keys_linux.py'));
+  } catch (e) {
+    return false;
+  }
+}
+
+// Linux環境で利用可能な外部入力コマンドを検出（/dev/uinput不可時のフォールバック）
+function detectLinuxInputTool() {
+  if (!IS_LINUX) return null;
+  const sessionType = (process.env.XDG_SESSION_TYPE || '').toLowerCase();
+  const candidates = sessionType === 'wayland'
+    ? ['ydotool', 'wtype', 'xdotool']
+    : ['xdotool', 'ydotool', 'wtype'];
+
+  for (const cmd of candidates) {
+    try {
+      execFileSync('which', [cmd], { stdio: 'ignore' });
+      return cmd;
+    } catch (e) {}
+  }
+  return null;
+}
+
+// Windows (powershell) / Linux (python3 uinput) の常駐パイプエンジンを共通起動
+function startPipeEngine(command, args, modeLabel) {
+  try {
+    const proc = spawn(command, args, {
       stdio: ['pipe', 'pipe', 'pipe']
     });
+    engineProcess = proc;
 
-    psProcess.stdout.on('data', (data) => {
+    proc.stdout.on('data', (data) => {
       const output = data.toString().trim();
       if (output.includes('NATIVE_KEY_ENGINE_READY')) {
         isKeyEngineReady = true;
-        console.log('[NativeKey] Windows Nativeキーストロークエンジン & PC画面スリープ防止が準備完了しました');
+        console.log(`[NativeKey] ${modeLabel} が準備完了しました`);
       } else if (output.startsWith('OK_TEXT')) {
         console.log(`[NativeKey] 貼り付け注入完了: ${output}`);
       }
     });
 
-    psProcess.stderr.on('data', (data) => {
+    proc.stderr.on('data', (data) => {
       console.error(`[NativeKey Error]: ${data.toString()}`);
     });
 
-    psProcess.on('exit', (code) => {
+    proc.on('error', (err) => {
+      console.error('[NativeKey] 起動エラー:', err.message);
+      isKeyEngineReady = false;
+      if (engineProcess === proc) engineProcess = null;
+    });
+
+    proc.on('exit', (code) => {
       console.warn(`[NativeKey] プロセス終了 (code: ${code})。再起動します...`);
       isKeyEngineReady = false;
-      setTimeout(initNativeKeyEngine, 1000);
+      if (engineProcess === proc) engineProcess = null;
+      setTimeout(initNativeKeyEngine, 2000);
     });
   } catch (err) {
     console.error('[NativeKey] 起動失敗:', err);
   }
 }
 
-// プロセス終了時にPowerShell子プロセスを確実に終了
+function initNativeKeyEngine() {
+  if (IS_WIN) {
+    const scriptPath = path.join(__dirname, 'native_keys.ps1');
+    if (!fs.existsSync(scriptPath)) {
+      console.warn('[NativeKey] native_keys.ps1 が見つからないためスキップします');
+      return;
+    }
+    engineMode = 'windows';
+    startPipeEngine('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], 'Windows Native入力エンジン & スリープ抑止');
+    return;
+  }
+
+  if (IS_LINUX && canUseLinuxUInput()) {
+    const pyScriptPath = path.join(__dirname, 'native_keys_linux.py');
+    engineMode = 'linux_uinput';
+    startPipeEngine('python3', ['-u', pyScriptPath], 'Linux uinput 仮想マウス・キーボードエンジン');
+    return;
+  }
+
+  linuxInputTool = detectLinuxInputTool();
+  if (linuxInputTool) {
+    engineMode = 'linux_cli';
+    isKeyEngineReady = true;
+    console.log(`[NativeKey] Linux入力エンジン (${linuxInputTool}) が利用可能です`);
+  } else {
+    engineMode = null;
+    isKeyEngineReady = false;
+    console.log('[NativeKey] Linuxネイティブ入力ツール未検出のため、サーバー中継・Web機能のみで動作します');
+  }
+}
+
+// プロセス終了時に常駐入力エンジン子プロセスを確実に終了
 process.on('exit', () => {
-  if (psProcess) {
-    try { psProcess.stdin.write("QUIT\n"); psProcess.kill(); } catch (e) {}
+  if (engineProcess) {
+    try { engineProcess.stdin.write('QUIT\n'); engineProcess.kill(); } catch (e) {}
   }
 });
-process.on('SIGINT', () => process.exit(0));
-process.on('SIGTERM', () => process.exit(0));
+
+// Linux外部コマンド用フォールバックディスパッチ（uinput不可環境向け）
+function runLinuxCliAction(data) {
+  if (!linuxInputTool || !data) return false;
+  try {
+    const keyMap = {
+      next: 'Right',
+      prev: 'Left',
+      first: 'Home',
+      last: 'End',
+      black: 'b',
+      white: 'w',
+      pointer: 'l',
+      play_pause: 'space',
+      start_slideshow: 'F5',
+      exit_slideshow: 'Escape'
+    };
+    if (linuxInputTool === 'xdotool') {
+      if (data.type === 'command' && keyMap[data.action]) {
+        spawn('xdotool', ['key', keyMap[data.action]], { stdio: 'ignore', detached: true }).unref();
+        return true;
+      } else if (data.type === 'mouse_move') {
+        spawn('xdotool', ['mousemove_relative', '--', String(Math.round(data.dx)), String(Math.round(data.dy))], { stdio: 'ignore', detached: true }).unref();
+        return true;
+      } else if (data.type === 'mouse_click') {
+        spawn('xdotool', ['click', data.button === 'right' ? '3' : '1'], { stdio: 'ignore', detached: true }).unref();
+        return true;
+      }
+    } else if (linuxInputTool === 'wtype') {
+      if (data.type === 'command' && keyMap[data.action]) {
+        spawn('wtype', ['-k', keyMap[data.action]], { stdio: 'ignore', detached: true }).unref();
+        return true;
+      } else if (data.type === 'keyboard_text' && data.text) {
+        spawn('wtype', [String(data.text)], { stdio: 'ignore', detached: true }).unref();
+        return true;
+      }
+    }
+  } catch (err) {
+    console.warn('[NativeKey Linux] 実行エラー:', err.message);
+  }
+  return false;
+}
+
+function isPipeEngineActive() {
+  return engineMode === 'windows' || engineMode === 'linux_uinput';
+}
 
 // キー送信実行関数
 function sendNativeKey(action) {
+  if (!isPipeEngineActive()) {
+    return runLinuxCliAction({ type: 'command', action });
+  }
   const cmd = action.toUpperCase();
 
-  if (!psProcess || !psProcess.stdin.writable) {
+  if (!engineProcess || !engineProcess.stdin.writable) {
     console.warn('[NativeKey] プロセス再起動中...');
     initNativeKeyEngine();
     return false;
   }
 
   try {
-    psProcess.stdin.write(`${cmd}\n`);
+    engineProcess.stdin.write(`${cmd}\n`);
     console.log(`[NativeKey] キー送信実行: ${cmd}`);
     return true;
   } catch (err) {
@@ -101,12 +209,13 @@ function sendNativeKey(action) {
 
 // 低レイテンシ マウス・コマンド送信関数
 function sendNativeMouse(cmd) {
-  if (!psProcess || !psProcess.stdin.writable) {
+  if (!isPipeEngineActive()) return false;
+  if (!engineProcess || !engineProcess.stdin.writable) {
     initNativeKeyEngine();
     return false;
   }
   try {
-    psProcess.stdin.write(`${cmd}\n`);
+    engineProcess.stdin.write(`${cmd}\n`);
     return true;
   } catch (err) {
     return false;
@@ -156,6 +265,10 @@ function queueNativeMouseScroll(delta) {
 // OSネイティブ操作（マウス・キーボード・コマンド）の統合ハンドラ
 function handleNativeAction(data) {
   if (!data) return false;
+
+  if (!isPipeEngineActive()) {
+    return runLinuxCliAction(data);
+  }
 
   if (data.type === 'mouse_move') {
     const dx = Math.round(data.dx);
@@ -227,13 +340,14 @@ function handleNativeAction(data) {
 initNativeKeyEngine();
 
 // ------------------------------------------------------------------------------
-// 2. Cloudflare Tunnel 自動連携
-// ------------------------------------------------------------------------------
-// 2. Cloudflare Tunnel 自動連携 & セルフヒーリング
+// 2. Cloudflare Tunnel 自動連携 & セルフヒーリング (Windows / Linux / macOS対応)
 // ------------------------------------------------------------------------------
 let cloudflaredProcess = null;
+let untunTunnel = null;
 let currentTunnelUrl = '';
 let isRestartingTunnel = false;
+let tunnelRetryCount = 0;
+let tunnelRestartTimer = null;
 
 function broadcastTunnelUpdate() {
   const payload = JSON.stringify({
@@ -249,79 +363,152 @@ function broadcastTunnelUpdate() {
   }
 }
 
-function startCloudflareTunnel() {
-  const exePath = path.join(__dirname, 'cloudflared.exe');
+function onTunnelUrlReady(rawUrl) {
+  const cleanUrl = String(rawUrl || '').replace(/\/$/, '');
+  if (!cleanUrl || cleanUrl === currentTunnelUrl) return;
+  currentTunnelUrl = cleanUrl;
+  tunnelRetryCount = 0;
+  console.log('================================================================');
+  console.log('  [Cloudflare] トンネルURLが正常に発行されました:');
+  console.log(`  👉 ${currentTunnelUrl}/`);
+  console.log('  【スマホのカメラで下記QRコードを読み取れば即座に操作可能】');
+  console.log('================================================================');
+  QRCode.toString(`${currentTunnelUrl}/`, { type: 'terminal', small: true }, (err, qr) => {
+    if (!err && qr) console.log(qr);
+  });
+  broadcastTunnelUpdate();
+}
+
+// OSに応じた実行可能な cloudflared バイナリを解決
+function resolveCloudflaredBinary() {
+  const localName = IS_WIN ? 'cloudflared.exe' : 'cloudflared';
+  const localPath = path.join(__dirname, localName);
+  if (fs.existsSync(localPath)) {
+    try {
+      if (IS_WIN) return localPath;
+      fs.accessSync(localPath, fs.constants.X_OK);
+      return localPath;
+    } catch (e) {}
+  }
 
   try {
-    console.log('[Cloudflare] クイックトンネルを起動しています...');
-    cloudflaredProcess = spawn(exePath, [
-      'tunnel',
-      '--url',
-      `http://localhost:${PORT}`
-    ]);
+    const cmd = IS_WIN ? 'where' : 'which';
+    const found = execFileSync(cmd, ['cloudflared'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .trim()
+      .split(/\r?\n/)[0];
+    if (found) return found;
+  } catch (e) {}
 
-    cloudflaredProcess.stderr.on('data', (data) => {
-      const text = data.toString();
-      const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
-      if (match) {
-        const newUrl = match[0];
-        if (newUrl !== currentTunnelUrl) {
-          currentTunnelUrl = newUrl;
-          console.log('================================================================');
-          console.log(`  [Cloudflare] トンネルURLが正常に発行されました:`);
-          console.log(`  👉 ${currentTunnelUrl}/`);
-          console.log('  【スマホのカメラで下記QRコードを読み取れば即座に操作可能】');
-          console.log('================================================================');
-          QRCode.toString(`${currentTunnelUrl}/`, { type: 'terminal', small: true }, (err, qr) => {
-            if (!err && qr) console.log(qr);
-          });
-          broadcastTunnelUpdate();
-        }
-      }
-    });
+  return null;
+}
 
-    cloudflaredProcess.on('exit', (code) => {
-      console.warn(`[Cloudflare] トンネルが終了しました (code: ${code})。再接続を試みます...`);
-      currentTunnelUrl = '';
-      broadcastTunnelUpdate();
-      if (!isRestartingTunnel) {
-        setTimeout(startCloudflareTunnel, 4000);
-      }
-    });
+function scheduleTunnelRetry() {
+  if (isRestartingTunnel) return;
+  if (tunnelRestartTimer) clearTimeout(tunnelRestartTimer);
+  const delayMs = Math.min(30000, 4000 * Math.pow(1.5, Math.min(tunnelRetryCount, 4)));
+  tunnelRetryCount++;
+  tunnelRestartTimer = setTimeout(startCloudflareTunnel, delayMs);
+}
 
-    cloudflaredProcess.on('error', (err) => {
-      console.error('[Cloudflare] プロセスエラー:', err.message);
+async function stopActiveTunnel() {
+  if (tunnelRestartTimer) {
+    clearTimeout(tunnelRestartTimer);
+    tunnelRestartTimer = null;
+  }
+  if (cloudflaredProcess) {
+    try { cloudflaredProcess.kill(); } catch (e) {}
+    cloudflaredProcess = null;
+  }
+  if (untunTunnel) {
+    try { await untunTunnel.close(); } catch (e) {}
+    untunTunnel = null;
+  }
+}
+
+async function startCloudflareTunnel() {
+  const binPath = resolveCloudflaredBinary();
+
+  // 1. 直接実行可能な cloudflared バイナリがある場合（http2固定で接続安定化）
+  if (binPath) {
+    try {
+      console.log(`[Cloudflare] クイックトンネルを起動しています (${path.basename(binPath)})...`);
+      cloudflaredProcess = spawn(binPath, [
+        'tunnel',
+        '--protocol', 'http2',
+        '--no-autoupdate',
+        '--url', `http://localhost:${PORT}`
+      ]);
+
+      const handleOutput = (data) => {
+        const text = data.toString();
+        const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
+        if (match) onTunnelUrlReady(match[0]);
+      };
+
+      cloudflaredProcess.stdout.on('data', handleOutput);
+      cloudflaredProcess.stderr.on('data', handleOutput);
+
+      cloudflaredProcess.on('exit', (code) => {
+        console.warn(`[Cloudflare] トンネルが終了しました (code: ${code})。再接続を試みます...`);
+        cloudflaredProcess = null;
+        currentTunnelUrl = '';
+        broadcastTunnelUpdate();
+        scheduleTunnelRetry();
+      });
+
+      cloudflaredProcess.on('error', (err) => {
+        console.error('[Cloudflare] プロセスエラー:', err.message);
+      });
+      return;
+    } catch (err) {
+      console.error('[Cloudflare] バイナリ起動エラー:', err.message);
+    }
+  }
+
+  // 2. バイナリ未配置時は untun を使って OS別の cloudflared を自動取得・起動
+  try {
+    console.log('[Cloudflare] untun 経由でクイックトンネルを起動しています...');
+    const { startTunnel } = await import('untun');
+    const tunnel = await startTunnel({
+      url: `http://localhost:${PORT}`,
+      acceptCloudflareNotice: true,
+      extraArgs: ['--protocol', 'http2', '--no-autoupdate']
     });
+    if (!tunnel) {
+      throw new Error('untun startTunnel が null を返しました');
+    }
+    untunTunnel = tunnel;
+    const url = await tunnel.getURL();
+    if (url) {
+      onTunnelUrlReady(url);
+    } else {
+      throw new Error('トンネルURLを取得できませんでした');
+    }
   } catch (err) {
-    console.error('[Cloudflare] 起動エラー:', err.message);
+    console.error('[Cloudflare] untun 起動エラー:', err.message);
+    currentTunnelUrl = '';
+    broadcastTunnelUpdate();
+    scheduleTunnelRetry();
   }
 }
 
 // トンネル再起動関数
-function restartCloudflareTunnel() {
-  return new Promise((resolve) => {
-    isRestartingTunnel = true;
-    currentTunnelUrl = '';
-    broadcastTunnelUpdate();
-    if (cloudflaredProcess) {
-      try {
-        cloudflaredProcess.kill();
-      } catch (e) {}
-      cloudflaredProcess = null;
-    }
-    setTimeout(() => {
-      isRestartingTunnel = false;
-      startCloudflareTunnel();
-      let attempts = 0;
-      const waitInterval = setInterval(() => {
-        attempts++;
-        if (currentTunnelUrl || attempts > 20) {
-          clearInterval(waitInterval);
-          resolve(currentTunnelUrl);
-        }
-      }, 500);
-    }, 1000);
-  });
+async function restartCloudflareTunnel() {
+  isRestartingTunnel = true;
+  currentTunnelUrl = '';
+  broadcastTunnelUpdate();
+  await stopActiveTunnel();
+
+  await new Promise((r) => setTimeout(r, 800));
+  isRestartingTunnel = false;
+  startCloudflareTunnel();
+
+  let attempts = 0;
+  while (!currentTunnelUrl && attempts < 40) {
+    await new Promise((r) => setTimeout(r, 500));
+    attempts++;
+  }
+  return currentTunnelUrl;
 }
 
 startCloudflareTunnel();
@@ -329,23 +516,39 @@ startCloudflareTunnel();
 // ------------------------------------------------------------------------------
 // 3. ネットワーク情報
 // ------------------------------------------------------------------------------
+const VIRTUAL_NIC_PATTERN = /^(docker|veth|br-|virbr|vmnet|vboxnet|tailscale|wg|tun|tap|zt|utun)/i;
+const WIFI_NIC_PATTERN = /wi-?fi|wlan|wlp|wireless/i;
+
+function isPrivateLanIpv4(ip) {
+  return /^192\.168\./.test(ip) || /^10\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
+}
+
 function getLocalIpAddresses() {
   const interfaces = os.networkInterfaces();
   const addresses = [];
 
   for (const name of Object.keys(interfaces)) {
+    if (VIRTUAL_NIC_PATTERN.test(name)) continue;
     for (const net of interfaces[name]) {
       if (net.family === 'IPv4' && !net.internal) {
+        const isWifi = WIFI_NIC_PATTERN.test(name);
+        const isReachableLan = isPrivateLanIpv4(net.address) && net.netmask !== '255.255.255.255';
         addresses.push({
           name,
           address: net.address,
-          isWifi: /wi-?fi|wlan|wireless/i.test(name)
+          netmask: net.netmask,
+          isWifi,
+          isReachableLan
         });
       }
     }
   }
 
-  addresses.sort((a, b) => (b.isWifi ? 1 : 0) - (a.isWifi ? 1 : 0));
+  // 到達可能なプライベートLAN IP → Wi-Fi の順で優先
+  addresses.sort((a, b) => {
+    if (a.isReachableLan !== b.isReachableLan) return b.isReachableLan ? 1 : -1;
+    return (b.isWifi ? 1 : 0) - (a.isWifi ? 1 : 0);
+  });
   return addresses;
 }
 
@@ -362,7 +565,7 @@ function getDetailedNetworkInterfaces() {
         netmask: net.netmask,
         mac: net.mac,
         internal: net.internal,
-        isWifi: /wi-?fi|wlan|wireless/i.test(name)
+        isWifi: WIFI_NIC_PATTERN.test(name)
       });
     }
   }
@@ -479,16 +682,27 @@ app.get('/api/info', async (req, res) => {
       });
     }
 
+    let mobileCount = 0;
+    let pcCount = 0;
+    for (const info of clients.values()) {
+      if (info.type === 'mobile') mobileCount++;
+      if (info.type === 'pc' || info.type === 'pc_host') pcCount++;
+    }
+
+    const primaryNicInfo = allIps[0] || null;
     res.json({
       port: PORT,
       primaryIp,
       allIps,
+      isReachableLan: primaryNicInfo ? !!primaryNicInfo.isReachableLan : false,
       localRemoteUrl,
       localQrDataUrl,
       tunnelRemoteUrl,
       tunnelQrDataUrl,
       hasTunnel: !!currentTunnelUrl,
       connectedClients: wss.clients.size,
+      mobileCount,
+      pcCount,
       sleepPrevention: isKeyEngineReady
     });
   } catch (err) {
@@ -627,13 +841,17 @@ app.post('/api/refresh-tunnel', async (req, res) => {
 // ------------------------------------------------------------------------------
 const clients = new Map();
 
+function isPcClientType(type) {
+  return type === 'pc' || type === 'pc_host';
+}
+
 function broadcastStatus() {
   let mobileCount = 0;
   let pcCount = 0;
 
   for (const info of clients.values()) {
     if (info.type === 'mobile') mobileCount++;
-    if (info.type === 'pc') pcCount++;
+    if (isPcClientType(info.type)) pcCount++;
   }
 
   const payload = JSON.stringify({
@@ -651,7 +869,29 @@ function broadcastStatus() {
   }
 }
 
+// トンネル越し・モバイル回線での無通信サイレント切断を検知するハートビート
+const wsHeartbeatInterval = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      clients.delete(ws);
+      try { ws.terminate(); } catch (e) {}
+      continue;
+    }
+    ws.isAlive = false;
+    try { ws.ping(); } catch (e) {}
+  }
+}, 25000);
+
+wss.on('close', () => {
+  clearInterval(wsHeartbeatInterval);
+});
+
 wss.on('connection', (ws, req) => {
+  ws.isAlive = true;
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
   const clientInfo = {
     type: 'unknown',
     ip: req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress,
@@ -660,11 +900,28 @@ wss.on('connection', (ws, req) => {
   };
   clients.set(ws, clientInfo);
 
+  // トンネルURLが発行済みであれば接続直後に同期通知
+  if (currentTunnelUrl && ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify({
+      type: 'tunnel_update',
+      tunnelRemoteUrl: `${currentTunnelUrl}/`,
+      hasTunnel: true
+    }));
+  }
+
   broadcastStatus();
 
   ws.on('message', (message) => {
     try {
       const data = JSON.parse(message.toString());
+
+      // アプリレベルのレイテンシ・生存確認用ping
+      if (data.type === 'ping') {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', ts: data.ts || Date.now() }));
+        }
+        return;
+      }
 
       if (data.type === 'register') {
         clientInfo.type = data.clientType || 'unknown';
@@ -696,11 +953,11 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
-      // PCホストからのシステム診断データ返信を全スマホへリレー
-      if (data.type === 'system_info_data') {
+      // PCホストからのシステム診断データや状態同期を全スマホへリレー
+      if (data.type === 'system_info_data' || data.type === 'sync_state' || data.type === 'camera_closed_by_host') {
         const raw = JSON.stringify(data);
         for (const [sock, inf] of clients.entries()) {
-          if (sock !== ws && sock.readyState === sock.OPEN && inf.type !== 'pc') {
+          if (sock !== ws && sock.readyState === sock.OPEN && !isPcClientType(inf.type)) {
             sock.send(raw);
           }
         }
@@ -715,12 +972,12 @@ wss.on('connection', (ws, req) => {
       }
 
       // スマホから届いた操作メッセージを PC 側クライアントへもリレー送信（WebRTCフォールバック）
-      // ※高頻度の mouse_move / mouse_scroll はサーバー側でOS直結処理するため、PCブラウザへの再送（二重処理・帯域浪費）から除外
-      if (clientInfo.type !== 'pc') {
+      // ※サーバー側で既にOSネイティブ実行しているため、二重実行を防ぐフラグ(__fromWsRelay)を付与
+      if (!isPcClientType(clientInfo.type)) {
         if (data.type !== 'mouse_move' && data.type !== 'mouse_scroll') {
-          const rawMsg = JSON.stringify(data);
+          const rawMsg = JSON.stringify({ ...data, __fromWsRelay: true });
           for (const [sock, inf] of clients.entries()) {
-            if (sock !== ws && sock.readyState === sock.OPEN && inf.type === 'pc') {
+            if (sock !== ws && sock.readyState === sock.OPEN && isPcClientType(inf.type)) {
               sock.send(rawMsg);
             }
           }
@@ -756,7 +1013,7 @@ wss.on('connection', (ws, req) => {
         });
 
         for (const [socket, info] of clients.entries()) {
-          if (socket.readyState === socket.OPEN && info.type === 'pc') {
+          if (socket.readyState === socket.OPEN && isPcClientType(info.type)) {
             socket.send(logPayload);
           }
         }
@@ -786,27 +1043,33 @@ wss.on('connection', (ws, req) => {
   });
 });
 
-process.on('SIGINT', () => {
-  if (psProcess) psProcess.kill();
-  if (cloudflaredProcess) cloudflaredProcess.kill();
-  process.exit();
-});
+async function shutdownServer() {
+  if (engineProcess) {
+    try { engineProcess.stdin.write('QUIT\n'); engineProcess.kill(); } catch (e) {}
+  }
+  await stopActiveTunnel();
+  process.exit(0);
+}
 
-process.on('exit', () => {
-  if (psProcess) psProcess.kill();
-  if (cloudflaredProcess) cloudflaredProcess.kill();
-});
+process.on('SIGINT', shutdownServer);
+process.on('SIGTERM', shutdownServer);
 
 // ------------------------------------------------------------------------------
 // 6. サーバーリッスン開始
 // ------------------------------------------------------------------------------
 server.listen(PORT, '0.0.0.0', () => {
-  const primaryIp = getPrimaryIp();
+  const ips = getLocalIpAddresses();
+  const primaryIp = ips.length > 0 ? ips[0].address : 'localhost';
+  const isReachableLan = ips.length > 0 ? !!ips[0].isReachableLan : false;
   const localUrl = `http://${primaryIp}:${PORT}/`;
   console.log('================================================================');
-  console.log(`  WebSlideSwitch サーバーが起動しました`);
+  console.log(`  WebSlideSwitch サーバーが起動しました (${process.platform})`);
   console.log(`  ローカルURL:    http://localhost:${PORT}`);
   console.log(`  Wi-Fi接続URL:   ${localUrl}`);
+  if (!isReachableLan) {
+    console.log('  ※ 現在のネットワークはLAN直結が制限される環境(例: テザリング/464XLAT)の可能性があります。');
+    console.log('     スマホ接続には自動発行される Cloudflare Tunnel URL をご利用ください。');
+  }
   console.log('================================================================');
   QRCode.toString(localUrl, { type: 'terminal', small: true }, (err, qr) => {
     if (!err && qr) {
