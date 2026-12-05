@@ -1,21 +1,28 @@
 /**
- * WebSlideSwitch Chrome拡張機能 - ページ側ブリッジ (Content Script)
+ * WebSlideSwitch WebExtension - ページ側ブリッジ (Firefox / Chrome 両対応)
  *
  * WebSlideSwitch のWebページと拡張機能バックグラウンドを window.postMessage で中継する。
  */
 
 (function () {
+  const ext = globalThis.browser || globalThis.chrome;
+  if (!ext || !ext.runtime) return;
+
   // WebSlideSwitch アプリ画面（#hostView または #remoteArea を持つページ）でのみ動作
   const isWssApp = Boolean(document.getElementById("hostView") || document.getElementById("remoteArea"));
   if (!isWssApp) return;
 
   function safeSendMessage(msg, callback) {
     try {
-      if (!chrome.runtime || !chrome.runtime.id) return;
-      chrome.runtime.sendMessage(msg, (res) => {
-        if (chrome.runtime.lastError) return;
+      if (!ext.runtime || !ext.runtime.id) return;
+      const result = ext.runtime.sendMessage(msg, (res) => {
+        if (ext.runtime.lastError) return;
         if (callback) callback(res);
       });
+      // Firefox Promise 戻り値形式のエラー抑制
+      if (result && typeof result.catch === "function") {
+        result.catch(() => {});
+      }
     } catch (e) {}
   }
 
@@ -30,12 +37,10 @@
     if (data.source !== "wss-app") return;
 
     if (data.type === "WSS_PING") {
-      safeSendMessage({ type: "WSS_REGISTER_HOST" }, () => {
-        window.postMessage({ source: "wss-extension", type: "WSS_EXT_READY" }, "*");
-      });
+      window.postMessage({ source: "wss-extension", type: "WSS_EXT_READY" }, "*");
+      safeSendMessage({ type: "WSS_REGISTER_HOST" });
     } else if (data.type === "WSS_EXT_ACTION" && data.payload) {
       safeSendMessage({ type: "WSS_EXT_ACTION", payload: data.payload });
     }
   });
 })();
-

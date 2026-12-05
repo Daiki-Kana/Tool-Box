@@ -1,9 +1,12 @@
 /**
- * WebSlideSwitch Chrome拡張機能 - バックグラウンド Service Worker
+ * WebSlideSwitch WebExtension - バックグラウンド (Firefox / Chrome 両対応)
  *
  * WebSlideSwitch（ホストタブ）から受け取った操作コマンドを、
  * 別タブで開かれているスライド（Googleスライド / Canva / Web版PowerPoint / PDF等）へ送信する。
  */
+
+const ext = globalThis.browser || globalThis.chrome;
+const hasDebugger = Boolean(ext && ext.debugger && typeof ext.debugger.attach === "function");
 
 let hostTabId = null;
 let lastSlideTabId = null;
@@ -35,27 +38,36 @@ const SPECIAL_KEY_MAP = {
 };
 
 // タブ切り替え時に直前のスライド候補タブを記録
-chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+ext.tabs.onActivated.addListener(async ({ tabId }) => {
   if (tabId === hostTabId) return;
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (tab && tab.url && !tab.url.startsWith("chrome://") && !tab.url.startsWith("chrome-extension://")) {
+    const tab = await ext.tabs.get(tabId);
+    if (
+      tab &&
+      tab.url &&
+      !tab.url.startsWith("chrome://") &&
+      !tab.url.startsWith("about:") &&
+      !tab.url.startsWith("moz-extension://") &&
+      !tab.url.startsWith("chrome-extension://")
+    ) {
       lastSlideTabId = tabId;
     }
   } catch (e) {}
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+ext.tabs.onRemoved.addListener((tabId) => {
   if (tabId === hostTabId) hostTabId = null;
   if (tabId === lastSlideTabId) lastSlideTabId = null;
   attachedDebuggerTabs.delete(tabId);
 });
 
-chrome.debugger.onDetach.addListener((source) => {
-  if (source && typeof source.tabId === "number") {
-    attachedDebuggerTabs.delete(source.tabId);
-  }
-});
+if (hasDebugger && ext.debugger.onDetach) {
+  ext.debugger.onDetach.addListener((source) => {
+    if (source && typeof source.tabId === "number") {
+      attachedDebuggerTabs.delete(source.tabId);
+    }
+  });
+}
 
 /**
  * 操作対象となるスライドタブを特定する
@@ -64,12 +76,14 @@ chrome.debugger.onDetach.addListener((source) => {
 async function resolveTargetSlideTabId() {
   // 1. 現在フォーカスされているウィンドウのアクティブタブがホスト自身でなければ最優先で使用
   try {
-    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const [activeTab] = await ext.tabs.query({ active: true, lastFocusedWindow: true });
     if (
       activeTab &&
       activeTab.id !== hostTabId &&
       activeTab.url &&
       !activeTab.url.startsWith("chrome://") &&
+      !activeTab.url.startsWith("about:") &&
+      !activeTab.url.startsWith("moz-extension://") &&
       !activeTab.url.startsWith("chrome-extension://")
     ) {
       lastSlideTabId = activeTab.id;
@@ -80,7 +94,7 @@ async function resolveTargetSlideTabId() {
   // 2. 直前にアクティブだった通常タブが有効ならそれを使用
   if (lastSlideTabId !== null && lastSlideTabId !== hostTabId) {
     try {
-      const tab = await chrome.tabs.get(lastSlideTabId);
+      const tab = await ext.tabs.get(lastSlideTabId);
       if (tab && tab.id) return tab.id;
     } catch (e) {
       lastSlideTabId = null;
@@ -89,7 +103,7 @@ async function resolveTargetSlideTabId() {
 
   // 3. フォールバック: スライド系URLまたは直近の通常タブを検索
   try {
-    const allTabs = await chrome.tabs.query({});
+    const allTabs = await ext.tabs.query({});
     const slidePatterns = [
       "docs.google.com/presentation",
       "canva.com",
@@ -113,6 +127,8 @@ async function resolveTargetSlideTabId() {
         t.id !== hostTabId &&
         t.url &&
         !t.url.startsWith("chrome://") &&
+        !t.url.startsWith("about:") &&
+        !t.url.startsWith("moz-extension://") &&
         !t.url.startsWith("chrome-extension://")
     );
     return fallback ? fallback.id : null;
@@ -122,15 +138,16 @@ async function resolveTargetSlideTabId() {
 }
 
 /**
- * chrome.debugger を用いて信頼済みキーイベント (isTrusted: true) を送信
- * @param {number} tabId
- * @param {{ key: string, code: string, keyCode: number }} keyDef
+ * Chrome向け: chrome.debugger を用いた信頼済みキーイベント送信
  */
 async function dispatchTrustedKey(tabId, keyDef) {
+  if (!hasDebugger) {
+    throw new Error("debugger_unavailable");
+  }
   const target = { tabId };
   if (!attachedDebuggerTabs.has(tabId)) {
     try {
-      await chrome.debugger.attach(target, "1.3");
+      await ext.debugger.attach(target, "1.3");
       attachedDebuggerTabs.add(tabId);
     } catch (attachErr) {
       if (!String(attachErr?.message || "").includes("Another debugger")) {
@@ -147,23 +164,115 @@ async function dispatchTrustedKey(tabId, keyDef) {
     nativeVirtualKeyCode: keyDef.keyCode
   };
 
-  await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+  await ext.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
     type: "keyDown",
     ...baseParams
   });
-  await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+  await ext.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
     type: "keyUp",
     ...baseParams
   });
 }
 
 /**
- * chrome.debugger が使えない場合のフォールバック（ページ内DOMイベント＆ボタンクリック）
+ * Firefox / フォールバック向け: allFrames: true による DOM ボタンクリック ＋ キーイベント送信
  */
-async function dispatchDomFallbackKey(tabId, keyDef, action) {
-  await chrome.scripting.executeScript({
-    target: { tabId },
+async function dispatchDomSlideAction(tabId, keyDef, action) {
+  await ext.scripting.executeScript({
+    target: { tabId, allFrames: true },
     func: (def, act) => {
+      // 1. 暗転（black / white）は全画面オーバーレイでも確実にトグル可能にする
+      if (act === "black" || act === "white") {
+        if (window === window.top) {
+          const ID = "wss-ext-blank-overlay";
+          const existing = document.getElementById(ID);
+          const color = act === "black" ? "#000000" : "#ffffff";
+          if (existing && existing.dataset.color === color) {
+            existing.remove();
+            return;
+          }
+          if (existing) existing.remove();
+          const ov = document.createElement("div");
+          ov.id = ID;
+          ov.dataset.color = color;
+          Object.assign(ov.style, {
+            position: "fixed",
+            inset: "0",
+            backgroundColor: color,
+            zIndex: "2147483646",
+            pointerEvents: "none"
+          });
+          document.documentElement.appendChild(ov);
+        }
+        return;
+      }
+
+      // 2. Googleスライド / Canva のナビゲーションボタンを優先検索してクリック
+      const clickMatchingButton = (selectors) => {
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          if (el && typeof el.click === "function") {
+            el.click();
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const host = location.hostname;
+      if (act === "next") {
+        if (host.includes("docs.google.com")) {
+          if (
+            clickMatchingButton([
+              ".punch-viewer-nav-next",
+              "[aria-label='Next']",
+              "[aria-label='次へ']",
+              "[data-tooltip='Next']",
+              "[data-tooltip='次へ']"
+            ])
+          ) {
+            return;
+          }
+        } else if (host.includes("canva.com")) {
+          if (
+            clickMatchingButton([
+              "button[aria-label*='Next']",
+              "button[aria-label*='next']",
+              "button[aria-label*='次のページ']",
+              "button[aria-label*='次へ']"
+            ])
+          ) {
+            return;
+          }
+        }
+      } else if (act === "prev") {
+        if (host.includes("docs.google.com")) {
+          if (
+            clickMatchingButton([
+              ".punch-viewer-nav-prev",
+              "[aria-label='Previous']",
+              "[aria-label='前へ']",
+              "[data-tooltip='Previous']",
+              "[data-tooltip='前へ']"
+            ])
+          ) {
+            return;
+          }
+        } else if (host.includes("canva.com")) {
+          if (
+            clickMatchingButton([
+              "button[aria-label*='Previous']",
+              "button[aria-label*='previous']",
+              "button[aria-label*='前のページ']",
+              "button[aria-label*='前へ']"
+            ])
+          ) {
+            return;
+          }
+        }
+      }
+
+      // 3. 汎用 KeyboardEvent 送信（document / activeElement 双方に発火）
       const targetEl = document.activeElement || document.body || document.documentElement;
       const evtInit = {
         key: def.key,
@@ -173,17 +282,12 @@ async function dispatchDomFallbackKey(tabId, keyDef, action) {
         bubbles: true,
         cancelable: true
       };
-      targetEl.dispatchEvent(new KeyboardEvent("keydown", evtInit));
-      targetEl.dispatchEvent(new KeyboardEvent("keyup", evtInit));
-
-      // Googleスライドプレゼン時のクリック補助（右矢印の次へ相当）
-      if (act === "next" && location.hostname.includes("docs.google.com")) {
-        const nextBtn = document.querySelector(".punch-viewer-nav-next, [aria-label='Next'], [aria-label='次へ']");
-        if (nextBtn) nextBtn.click();
-      } else if (act === "prev" && location.hostname.includes("docs.google.com")) {
-        const prevBtn = document.querySelector(".punch-viewer-nav-prev, [aria-label='Previous'], [aria-label='前へ']");
-        if (prevBtn) prevBtn.click();
+      if (targetEl) {
+        targetEl.dispatchEvent(new KeyboardEvent("keydown", evtInit));
+        targetEl.dispatchEvent(new KeyboardEvent("keyup", evtInit));
       }
+      document.dispatchEvent(new KeyboardEvent("keydown", evtInit));
+      document.dispatchEvent(new KeyboardEvent("keyup", evtInit));
     },
     args: [keyDef, action]
   });
@@ -193,7 +297,7 @@ async function dispatchDomFallbackKey(tabId, keyDef, action) {
  * ページ内仮想レーザーポインター（トラックパッド操作の軽量可視化）
  */
 async function handleVirtualPointer(tabId, payload) {
-  await chrome.scripting.executeScript({
+  await ext.scripting.executeScript({
     target: { tabId },
     func: (data) => {
       const ID = "wss-virtual-laser-pointer";
@@ -241,7 +345,6 @@ async function handleVirtualPointer(tabId, payload) {
         const y = parseFloat(dot.dataset.py || String(window.innerHeight * 0.5));
         dot.style.opacity = "1";
 
-        // クリック位置の要素をクリック実行（スライド内リンクや次へクリックに対応）
         if (data.button !== "right") {
           const el = document.elementFromPoint(x, y);
           if (el && typeof el.click === "function") {
@@ -259,7 +362,7 @@ async function handleVirtualPointer(tabId, payload) {
 }
 
 // Content Bridge からのメッセージ受信
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
 
   if (message.type === "WSS_REGISTER_HOST") {
@@ -294,15 +397,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         try {
-          await dispatchTrustedKey(targetTabId, keyDef);
-          sendResponse({ ok: true, via: "debugger", targetTabId });
-        } catch (err) {
-          try {
-            await dispatchDomFallbackKey(targetTabId, keyDef, payload.action);
-            sendResponse({ ok: true, via: "dom_fallback", targetTabId });
-          } catch (e2) {
-            sendResponse({ ok: false, error: e2.message });
+          if (hasDebugger) {
+            await dispatchTrustedKey(targetTabId, keyDef);
+            sendResponse({ ok: true, via: "debugger", targetTabId });
+            return;
           }
+        } catch (err) {
+          // debugger不可時はDOMフォールバックへ進む
+        }
+
+        try {
+          await dispatchDomSlideAction(targetTabId, keyDef, payload.action);
+          sendResponse({ ok: true, via: "dom_action", targetTabId });
+        } catch (e2) {
+          sendResponse({ ok: false, error: e2.message });
         }
         return;
       }
@@ -311,11 +419,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const keyDef = SPECIAL_KEY_MAP[String(payload.key || "").toUpperCase()];
         if (keyDef) {
           try {
-            await dispatchTrustedKey(targetTabId, keyDef);
-            sendResponse({ ok: true, via: "debugger" });
-          } catch (err) {
-            await dispatchDomFallbackKey(targetTabId, keyDef, "");
-            sendResponse({ ok: true, via: "dom_fallback" });
+            if (hasDebugger) {
+              await dispatchTrustedKey(targetTabId, keyDef);
+              sendResponse({ ok: true, via: "debugger" });
+              return;
+            }
+          } catch (err) {}
+
+          try {
+            await dispatchDomSlideAction(targetTabId, keyDef, "");
+            sendResponse({ ok: true, via: "dom_action" });
+          } catch (e2) {
+            sendResponse({ ok: false, error: e2.message });
           }
         } else {
           sendResponse({ ok: false });
@@ -341,4 +456,3 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return false;
 });
-
