@@ -5310,6 +5310,14 @@
         sent = true;
       }
 
+      // 2.5 Chrome拡張機能ブリッジ (ローカルサーバー未起動時のブラウザ内スライド操作)
+      if (!sent && isExtensionConnected && typeof payload === 'object') {
+        try {
+          window.postMessage({ source: 'wss-app', type: 'WSS_EXT_ACTION', payload }, '*');
+          sent = true;
+        } catch (e) {}
+      }
+
       // 3. HTTP POST フォールバック (command/clipboard/key のみ。高頻度マウス移動では絶対にfetchしない)
       const isMouseStream = payload && (payload.type === 'mouse_move' || payload.type === 'mouse_scroll');
       if (!isMouseStream && !sent) {
@@ -5415,6 +5423,23 @@
         sendToNativeServer({ type: 'command', action: 'next' });
       });
     }
+
+    // --------------------------------------------------------------------------
+    // Chrome拡張機能ブリッジ連携 (OS非依存・ローカルサーバー不要のスライド操作)
+    // --------------------------------------------------------------------------
+    let isExtensionConnected = false;
+    window.addEventListener('message', (event) => {
+      if (event.source !== window || !event.data) return;
+      if (event.data.source === 'wss-extension' && event.data.type === 'WSS_EXT_READY') {
+        if (!isExtensionConnected) {
+          isExtensionConnected = true;
+          console.log('[Extension] WebSlideSwitch Bridge 拡張機能を検出しました');
+        }
+      }
+    });
+    try {
+      window.postMessage({ source: 'wss-app', type: 'WSS_PING' }, '*');
+    } catch (e) {}
 
     // Initial
     renderTimerUI();
