@@ -5351,6 +5351,7 @@
     // ホスト側でのコマンド・マウス操作受信処理
     function handleIncomingPeerData(data, options = {}) {
       if (!data) return;
+      console.log('[Host] リモート受信:', data.type, data.action || '');
       const skipNative = !!(options.skipNative || data.__fromWsRelay);
 
       // 1. スライド操作コマンド (OSの最前面PowerPoint / Googleスライド / PDF送り)
