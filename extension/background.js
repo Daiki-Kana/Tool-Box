@@ -175,12 +175,43 @@ async function dispatchTrustedKey(tabId, keyDef) {
 }
 
 /**
+ * MV2 (tabs.executeScript) と MV3 (scripting.executeScript) の両方でスクリプトを実行する共通ヘルパー
+ */
+async function executeScriptInTab(tabId, func, args = [], allFrames = false) {
+  if (ext.scripting && typeof ext.scripting.executeScript === "function") {
+    return ext.scripting.executeScript({
+      target: { tabId, allFrames },
+      func,
+      args
+    });
+  }
+  const serializedArgs = JSON.stringify(args);
+  const code = `(${func.toString()}).apply(null, ${serializedArgs});`;
+  return new Promise((resolve, reject) => {
+    try {
+      const maybePromise = ext.tabs.executeScript(tabId, { code, allFrames }, (results) => {
+        if (ext.runtime && ext.runtime.lastError) {
+          reject(new Error(ext.runtime.lastError.message));
+        } else {
+          resolve(results);
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(resolve).catch(reject);
+      }
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+/**
  * Firefox / フォールバック向け: allFrames: true による DOM ボタンクリック ＋ キーイベント送信
  */
 async function dispatchDomSlideAction(tabId, keyDef, action) {
-  await ext.scripting.executeScript({
-    target: { tabId, allFrames: true },
-    func: (def, act) => {
+  await executeScriptInTab(
+    tabId,
+    (def, act) => {
       // 1. 暗転（black / white）は全画面オーバーレイでも確実にトグル可能にする
       if (act === "black" || act === "white") {
         if (window === window.top) {
@@ -289,17 +320,18 @@ async function dispatchDomSlideAction(tabId, keyDef, action) {
       document.dispatchEvent(new KeyboardEvent("keydown", evtInit));
       document.dispatchEvent(new KeyboardEvent("keyup", evtInit));
     },
-    args: [keyDef, action]
-  });
+    [keyDef, action],
+    true
+  );
 }
 
 /**
  * ページ内仮想レーザーポインター（トラックパッド操作の軽量可視化）
  */
 async function handleVirtualPointer(tabId, payload) {
-  await ext.scripting.executeScript({
-    target: { tabId },
-    func: (data) => {
+  await executeScriptInTab(
+    tabId,
+    (data) => {
       const ID = "wss-virtual-laser-pointer";
       let dot = document.getElementById(ID);
       if (!dot) {
@@ -357,8 +389,9 @@ async function handleVirtualPointer(tabId, payload) {
         if (dot) dot.style.opacity = "0";
       }, 3000);
     },
-    args: [payload]
-  });
+    [payload],
+    false
+  );
 }
 
 // Content Bridge からのメッセージ受信

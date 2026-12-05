@@ -1,18 +1,15 @@
 {
-  "manifest_version": 3,
+  "manifest_version": 2,
   "name": "WebSlideSwitch Bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Webアプリ単体でブラウザ上のスライド（Googleスライド・Canva・PowerPoint Online・PDF等）を操作するための軽量ブリッジ拡張機能です。",
   "permissions": [
     "tabs",
-    "scripting"
-  ],
-  "host_permissions": [
     "<all_urls>"
   ],
   "background": {
-    "service_worker": "background.js",
-    "scripts": ["background.js"]
+    "scripts": ["background.js"],
+    "persistent": false
   },
   "content_scripts": [
     {
@@ -24,7 +21,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "webslideswitch-bridge@tool-box.local",
-      "strict_min_version": "115.0"
+      "strict_min_version": "109.0"
     }
   }
 }
