@@ -4923,7 +4923,13 @@
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && isAwakeEnabled) requestWakeLock();
+      if (document.visibilityState === 'visible') {
+        if (isAwakeEnabled) requestWakeLock();
+        const cfgVis = getTargetServerConfig();
+        if ((!checkIsStaticHost() || cfgVis.hasCustomServer) && (!socket || socket.readyState === WebSocket.CLOSED)) {
+          connectWebSocket();
+        }
+      }
     });
 
     window.addEventListener('pointerdown', () => {

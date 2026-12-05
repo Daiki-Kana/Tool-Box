@@ -47,6 +47,22 @@ def render_svg_icon(svg_template: str, color: str, size: int = 18) -> QtGui.QIco
     return QtGui.QIcon(pixmap)
 
 
+def render_status_dot(color: str, size: int = 8) -> QtGui.QPixmap:
+    """高DPI環境でも歪まない真円のステータスドットを描画"""
+    scale = 2
+    px = size * scale
+    pixmap = QtGui.QPixmap(px, px)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    p = QtGui.QPainter(pixmap)
+    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    p.setPen(QtCore.Qt.PenStyle.NoPen)
+    p.setBrush(QtGui.QColor(color))
+    p.drawEllipse(1, 1, px - 2, px - 2)
+    p.end()
+    pixmap.setDevicePixelRatio(scale)
+    return pixmap
+
+
 def create_tray_icon(connected: bool, server_ready: bool) -> QtGui.QIcon:
     """タスクバー用のミニマルなQR/接続アイコンを動的生成"""
     size = 64
@@ -166,8 +182,10 @@ class TrayPopupWindow(QtWidgets.QWidget):
         pill_layout.setSpacing(7)
 
         self.status_dot = QtWidgets.QLabel()
-        self.status_dot.setFixedSize(8, 8)
-        self.status_dot.setStyleSheet("background: #A1A1AA; border-radius: 4px; border: none;")
+        self.status_dot.setFixedSize(10, 10)
+        self.status_dot.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.status_dot.setStyleSheet("background: transparent; border: none;")
+        self.status_dot.setPixmap(render_status_dot("#A1A1AA", 8))
 
         self.phone_icon = QtWidgets.QLabel()
         self.phone_icon.setPixmap(render_svg_icon(SVG_PHONE, "#18181B", 15).pixmap(15, 15))
@@ -352,7 +370,7 @@ class TrayPopupWindow(QtWidgets.QWidget):
         online = bool(self.latest_info.get("_online"))
         if not online:
             err_msg = self.latest_info.get("_error") or ""
-            self.status_dot.setStyleSheet("background: #A1A1AA; border-radius: 4px; border: none;")
+            self.status_dot.setPixmap(render_status_dot("#A1A1AA", 8))
             self.status_label.setText("Error" if err_msg else "Offline")
             self.qr_label.setPixmap(QtGui.QPixmap())
             self.qr_label.setText(err_msg if err_msg else "Starting...")
@@ -361,10 +379,10 @@ class TrayPopupWindow(QtWidgets.QWidget):
 
         mobile_count = int(self.latest_info.get("mobileCount") or 0)
         if mobile_count > 0:
-            self.status_dot.setStyleSheet("background: #22C55E; border-radius: 4px; border: none;")
+            self.status_dot.setPixmap(render_status_dot("#22C55E", 8))
             self.status_label.setText(f"Connected ({mobile_count})")
         else:
-            self.status_dot.setStyleSheet("background: #18181B; border-radius: 4px; border: none;")
+            self.status_dot.setPixmap(render_status_dot("#18181B", 8))
             self.status_label.setText("Waiting")
 
         if self.active_tab == "tunnel":

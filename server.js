@@ -912,6 +912,7 @@ wss.on('connection', (ws, req) => {
   broadcastStatus();
 
   ws.on('message', (message) => {
+    ws.isAlive = true;
     try {
       const data = JSON.parse(message.toString());
 
