@@ -19,10 +19,9 @@
     } catch (e) {}
   }
 
-  // ホストタブとして登録し、ページ側へ準備完了を通知
-  safeSendMessage({ type: "WSS_REGISTER_HOST" }, () => {
-    window.postMessage({ source: "wss-extension", type: "WSS_EXT_READY" }, "*");
-  });
+  // 即座にページ側へ拡張機能の存在を通知し、バックグラウンドへホストタブ登録を送信
+  window.postMessage({ source: "wss-extension", type: "WSS_EXT_READY" }, "*");
+  safeSendMessage({ type: "WSS_REGISTER_HOST" });
 
   // ページ側からのメッセージを受信してバックグラウンドへ転送
   window.addEventListener("message", (event) => {

@@ -129,8 +129,15 @@ async function resolveTargetSlideTabId() {
 async function dispatchTrustedKey(tabId, keyDef) {
   const target = { tabId };
   if (!attachedDebuggerTabs.has(tabId)) {
-    await chrome.debugger.attach(target, "1.3");
-    attachedDebuggerTabs.add(tabId);
+    try {
+      await chrome.debugger.attach(target, "1.3");
+      attachedDebuggerTabs.add(tabId);
+    } catch (attachErr) {
+      if (!String(attachErr?.message || "").includes("Another debugger")) {
+        throw attachErr;
+      }
+      attachedDebuggerTabs.add(tabId);
+    }
   }
 
   const baseParams = {
@@ -141,7 +148,7 @@ async function dispatchTrustedKey(tabId, keyDef) {
   };
 
   await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
-    type: "rawKeyDown",
+    type: "keyDown",
     ...baseParams
   });
   await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
@@ -264,6 +271,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "WSS_EXT_ACTION") {
+    if (sender && sender.tab && typeof sender.tab.id === "number") {
+      hostTabId = sender.tab.id;
+    }
     const payload = message.payload;
     if (!payload) {
       sendResponse({ ok: false });

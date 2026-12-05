@@ -5310,11 +5310,11 @@
         sent = true;
       }
 
-      // 2.5 Chrome拡張機能ブリッジ (ローカルサーバー未起動時のブラウザ内スライド操作)
-      if (!sent && isExtensionConnected && typeof payload === 'object') {
+      // 2.5 Chrome拡張機能ブリッジ (ローカルサーバー未起動時はタイミング競合回避のため常時postMessage送信を試行)
+      if (!sent && !isMobileClientContext() && typeof payload === 'object') {
         try {
           window.postMessage({ source: 'wss-app', type: 'WSS_EXT_ACTION', payload }, '*');
-          sent = true;
+          if (isExtensionConnected) sent = true;
         } catch (e) {}
       }
 
