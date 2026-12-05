@@ -7,10 +7,12 @@
 import base64
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 import webbrowser
@@ -349,10 +351,11 @@ class TrayPopupWindow(QtWidgets.QWidget):
     def render_info(self):
         online = bool(self.latest_info.get("_online"))
         if not online:
+            err_msg = self.latest_info.get("_error") or ""
             self.status_dot.setStyleSheet("background: #A1A1AA; border-radius: 4px; border: none;")
-            self.status_label.setText("Offline")
+            self.status_label.setText("Error" if err_msg else "Offline")
             self.qr_label.setPixmap(QtGui.QPixmap())
-            self.qr_label.setText("Starting...")
+            self.qr_label.setText(err_msg if err_msg else "Starting...")
             self.url_label.setText("--")
             return
 
@@ -418,6 +421,8 @@ class WebSlideSwitchTrayApp:
         self.app = app
         self.app.setQuitOnLastWindowClosed(False)
         self.server_proc = None
+        self.last_start_attempt = 0.0
+        self.last_error = ""
 
         self.poller = ServerPoller()
         self.popup = TrayPopupWindow(self.poller)
@@ -458,17 +463,48 @@ class WebSlideSwitchTrayApp:
         except Exception:
             return False
 
+    def _resolve_node_binary(self) -> str:
+        found = shutil.which("node")
+        if found:
+            return found
+        candidates = [
+            Path.home() / ".local" / "bin" / "node",
+            Path("/usr/local/bin/node"),
+            Path("/usr/bin/node"),
+        ]
+        for cand in candidates:
+            if cand.exists() and os.access(cand, os.X_OK):
+                return str(cand)
+        return ""
+
     def _ensure_server_running(self):
         if self._is_server_alive():
+            self.last_error = ""
             return
-        log_fp = open(LOG_PATH, "ab")
-        self.server_proc = subprocess.Popen(
-            ["node", str(BASE_DIR / "server.js")],
-            cwd=str(BASE_DIR),
-            stdout=log_fp,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        if self.server_proc and self.server_proc.poll() is None:
+            return
+        now = time.monotonic()
+        if now - self.last_start_attempt < 3.0:
+            return
+        self.last_start_attempt = now
+
+        node_bin = self._resolve_node_binary()
+        if not node_bin:
+            self.last_error = "node not found"
+            return
+
+        try:
+            with open(LOG_PATH, "ab") as log_fp:
+                self.server_proc = subprocess.Popen(
+                    [node_bin, str(BASE_DIR / "server.js")],
+                    cwd=str(BASE_DIR),
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            self.last_error = ""
+        except Exception as err:
+            self.last_error = str(err)
 
     def _stop_server(self):
         if self.server_proc and self.server_proc.poll() is None:
@@ -499,6 +535,10 @@ class WebSlideSwitchTrayApp:
         mobile_count = int(info.get("mobileCount") or 0)
         self.tray.setIcon(create_tray_icon(mobile_count > 0, online))
         if not online:
+            self._ensure_server_running()
+            if self.last_error:
+                info = dict(info)
+                info["_error"] = self.last_error
             self.tray.setToolTip("WebSlideSwitch: Starting...")
         elif mobile_count > 0:
             self.tray.setToolTip(f"WebSlideSwitch: Connected ({mobile_count})")
@@ -516,6 +556,12 @@ class WebSlideSwitchTrayApp:
 def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("WebSlideSwitch")
+
+    lock_file = QtCore.QLockFile("/tmp/webslideswitch_tray.lock")
+    lock_file.setStaleLockTime(0)
+    if not lock_file.tryLock(100):
+        sys.exit(0)
+
     tray_app = WebSlideSwitchTrayApp(app)
 
     def handle_sig(_sig, _frame):
