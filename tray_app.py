@@ -440,6 +440,144 @@ class TrayPopupWindow(QtWidgets.QWidget):
             super().keyPressEvent(event)
 
 
+class CameraPipWindow(QtWidgets.QWidget):
+    """スマホからのライブカメラ映像をPC画面右下に最前面表示するボーダーレスPiP小窓"""
+    frame_received = QtCore.Signal(bytes)
+    closed_by_user = QtCore.Signal()
+
+    def __init__(self):
+        super().__init__()
+        self._running = False
+        self._drag_offset = None
+        self._positioned = False
+
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedSize(320, 210)
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+
+        self.card = QtWidgets.QFrame()
+        self.card.setObjectName("PipCard")
+        self.card.setStyleSheet(
+            """
+            #PipCard {
+                background-color: #111113;
+                border: none;
+                border-radius: 14px;
+            }
+            #PipCloseBtn {
+                background-color: rgba(17, 17, 19, 0.72);
+                border: none;
+                border-radius: 14px;
+            }
+            #PipCloseBtn:hover {
+                background-color: rgba(24, 24, 27, 0.92);
+            }
+            """
+        )
+
+        self.video_label = QtWidgets.QLabel(self.card)
+        self.video_label.setGeometry(0, 0, 320, 210)
+        self.video_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.video_label.setText("Connecting Camera...")
+        self.video_label.setStyleSheet("color: #A1A1AA; font-size: 12px; background: transparent; border: none;")
+
+        self.btn_close = QtWidgets.QPushButton(self.card)
+        self.btn_close.setObjectName("PipCloseBtn")
+        self.btn_close.setFixedSize(28, 28)
+        self.btn_close.move(284, 8)
+        self.btn_close.setIcon(render_svg_icon(SVG_CLOSE, "#FFFFFF", 14))
+        self.btn_close.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_close.clicked.connect(self._on_close_clicked)
+
+        root.addWidget(self.card)
+        self.frame_received.connect(self._render_frame)
+
+    def _on_close_clicked(self):
+        self.stop_stream()
+        self.closed_by_user.emit()
+
+    def start_stream(self):
+        if not self._positioned:
+            screen = QtGui.QGuiApplication.primaryScreen()
+            if screen:
+                geo = screen.availableGeometry()
+                self.move(geo.right() - self.width() - 20, geo.bottom() - self.height() - 20)
+            self._positioned = True
+
+        self.show()
+        self.raise_()
+        if self._running:
+            return
+        self._running = True
+        threading.Thread(target=self._stream_loop, daemon=True).start()
+
+    def stop_stream(self):
+        self._running = False
+        self.hide()
+        self.video_label.setPixmap(QtGui.QPixmap())
+        self.video_label.setText("Connecting Camera...")
+
+    def _stream_loop(self):
+        while self._running:
+            try:
+                req = urllib.request.Request(f"{API_BASE}/api/camera-stream", method="GET")
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    buf = b""
+                    while self._running:
+                        chunk = resp.read(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while True:
+                            start = buf.find(b"\xff\xd8")
+                            if start == -1:
+                                if len(buf) > 65536:
+                                    buf = buf[-1024:]
+                                break
+                            end = buf.find(b"\xff\xd9", start + 2)
+                            if end == -1:
+                                break
+                            jpeg = buf[start : end + 2]
+                            buf = buf[end + 2 :]
+                            self.frame_received.emit(jpeg)
+            except Exception:
+                if self._running:
+                    time.sleep(0.5)
+
+    def _render_frame(self, jpeg: bytes):
+        if not self._running:
+            return
+        pix = QtGui.QPixmap()
+        if pix.loadFromData(jpeg, "JPEG"):
+            scaled = pix.scaled(
+                self.video_label.size(),
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                QtCore.Qt.TransformationMode.SmoothTransformation,
+            )
+            self.video_label.setPixmap(scaled)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent):
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent):
+        if self._drag_offset is not None and event.buttons() & QtCore.Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent):
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+
 class WebSlideSwitchTrayApp:
     """バックエンドサーバー管理とタスクバー常駐アイコンを統括"""
 
@@ -453,6 +591,8 @@ class WebSlideSwitchTrayApp:
 
         self.poller = ServerPoller()
         self.popup = TrayPopupWindow(self.poller)
+        self.camera_pip = CameraPipWindow()
+        self.camera_pip.closed_by_user.connect(self._on_pip_closed_by_user)
 
         self.tray = QtWidgets.QSystemTrayIcon(create_tray_icon(False, False), self.app)
         self.tray.setToolTip("WebSlideSwitch: Starting")
@@ -575,10 +715,25 @@ class WebSlideSwitchTrayApp:
             if self.last_error:
                 info = dict(info)
                 info["_error"] = self.last_error
+        camera_active = bool(info.get("cameraActive")) if online else False
+        if camera_active:
+            self.camera_pip.start_stream()
+        elif self.camera_pip.isVisible():
+            self.camera_pip.stop_stream()
         self.popup.update_info(info)
+
+    def _on_pip_closed_by_user(self):
+        def _notify():
+            try:
+                req = urllib.request.Request(f"{API_BASE}/api/camera-stop", method="POST", data=b"{}")
+                urllib.request.urlopen(req, timeout=2.0).close()
+            except Exception:
+                pass
+        threading.Thread(target=_notify, daemon=True).start()
 
     def quit_app(self):
         self.timer.stop()
+        self.camera_pip.stop_stream()
         self._stop_server()
         self.tray.hide()
         self.app.quit()

@@ -717,11 +717,72 @@ app.get('/api/info', async (req, res) => {
       connectedClients: wss.clients.size,
       mobileCount,
       pcCount,
-      sleepPrevention: isKeyEngineReady
+      sleepPrevention: isKeyEngineReady,
+      cameraActive: isCameraStreamActive
     });
   } catch (err) {
     res.status(500).json({ error: '接続情報の生成に失敗しました' });
   }
+});
+
+// ------------------------------------------------------------------------------
+// ライブカメラ映像のローカル MJPEG ストリーム中継 (トレイアプリ PiP 用)
+// ------------------------------------------------------------------------------
+let isCameraStreamActive = false;
+let latestCameraJpeg = null;
+const mjpegClients = new Set();
+
+function pushCameraFrameToMjpeg(jpegBuf) {
+  latestCameraJpeg = jpegBuf;
+  if (mjpegClients.size === 0) return;
+  const header = Buffer.from(
+    `--wssframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpegBuf.length}\r\n\r\n`
+  );
+  const footer = Buffer.from('\r\n');
+  for (const clientRes of mjpegClients) {
+    try {
+      if (!clientRes.writableEnded) {
+        clientRes.write(header);
+        clientRes.write(jpegBuf);
+        clientRes.write(footer);
+      }
+    } catch (e) {
+      mjpegClients.delete(clientRes);
+    }
+  }
+}
+
+app.get('/api/camera-stream', (req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'multipart/x-mixed-replace; boundary=wssframe',
+    'Cache-Control': 'no-cache, no-store, must-revalidate',
+    'Pragma': 'no-cache',
+    'Connection': 'keep-alive'
+  });
+  mjpegClients.add(res);
+  if (latestCameraJpeg) {
+    const header = Buffer.from(
+      `--wssframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${latestCameraJpeg.length}\r\n\r\n`
+    );
+    res.write(header);
+    res.write(latestCameraJpeg);
+    res.write(Buffer.from('\r\n'));
+  }
+  req.on('close', () => {
+    mjpegClients.delete(res);
+  });
+});
+
+app.post('/api/camera-stop', (req, res) => {
+  isCameraStreamActive = false;
+  latestCameraJpeg = null;
+  const stopMsg = JSON.stringify({ type: 'camera_closed_by_host' });
+  for (const [sock, inf] of clients.entries()) {
+    if (sock.readyState === sock.OPEN && !isPcClientType(inf.type)) {
+      try { sock.send(stopMsg); } catch (e) {}
+    }
+  }
+  res.json({ ok: true });
 });
 
 // PCシステム診断データの生成（APIおよびWebSocket用共通ロジック）
@@ -965,6 +1026,27 @@ wss.on('connection', (ws, req) => {
             }));
           }
         });
+        return;
+      }
+
+      // カメラ配信制御・フレーム中継（トレイPiP用）
+      if (data.type === 'camera_start') {
+        isCameraStreamActive = true;
+        return;
+      }
+      if (data.type === 'camera_stop') {
+        isCameraStreamActive = false;
+        latestCameraJpeg = null;
+        return;
+      }
+      if (data.type === 'camera_frame' && data.data) {
+        isCameraStreamActive = true;
+        const rawB64 = String(data.data);
+        const commaIdx = rawB64.indexOf(',');
+        const b64 = commaIdx >= 0 ? rawB64.slice(commaIdx + 1) : rawB64;
+        if (b64) {
+          pushCameraFrameToMjpeg(Buffer.from(b64, 'base64'));
+        }
         return;
       }
 

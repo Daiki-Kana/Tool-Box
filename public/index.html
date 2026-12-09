@@ -3070,6 +3070,9 @@
           } catch (e) {
             console.warn('[Camera] Failed to call peer:', e);
           }
+        } else if (socket && socket.readyState === WebSocket.OPEN) {
+          // サーバー(WebSocket)経由時はトレイアプリPiP向けに軽量JPEGフレームを配信
+          startWsCameraFrameLoop();
         }
       } catch (err) {
         console.error('[Camera] getUserMedia failed:', err);
@@ -3079,8 +3082,46 @@
       }
     }
 
+    let wsCameraFrameTimer = null;
+    let wsCameraCanvas = null;
+    let wsCameraCtx = null;
+
+    function startWsCameraFrameLoop() {
+      stopWsCameraFrameLoop();
+      if (!wsCameraCanvas) {
+        wsCameraCanvas = document.createElement('canvas');
+        wsCameraCtx = wsCameraCanvas.getContext('2d');
+      }
+      wsCameraFrameTimer = setInterval(() => {
+        if (!isCameraStreaming || !liveCameraVideo || !socket || socket.readyState !== WebSocket.OPEN) return;
+        if (liveCameraVideo.readyState < 2 || !liveCameraVideo.videoWidth) return;
+        // 送信バッファ詰まり防止（256KB以上滞留時はフレームを間引く）
+        if (socket.bufferedAmount > 262144) return;
+
+        const targetW = 640;
+        const targetH = Math.max(240, Math.round((liveCameraVideo.videoHeight / liveCameraVideo.videoWidth) * targetW));
+        if (wsCameraCanvas.width !== targetW || wsCameraCanvas.height !== targetH) {
+          wsCameraCanvas.width = targetW;
+          wsCameraCanvas.height = targetH;
+        }
+        wsCameraCtx.drawImage(liveCameraVideo, 0, 0, targetW, targetH);
+        try {
+          const dataUrl = wsCameraCanvas.toDataURL('image/jpeg', 0.6);
+          socket.send(JSON.stringify({ type: 'camera_frame', data: dataUrl }));
+        } catch (e) {}
+      }, 66);
+    }
+
+    function stopWsCameraFrameLoop() {
+      if (wsCameraFrameTimer) {
+        clearInterval(wsCameraFrameTimer);
+        wsCameraFrameTimer = null;
+      }
+    }
+
     // スマホ側: ライブカメラ配信の終了
     function stopLiveCamera() {
+      stopWsCameraFrameLoop();
       if (liveCameraStream) {
         liveCameraStream.getTracks().forEach(track => track.stop());
         liveCameraStream = null;
