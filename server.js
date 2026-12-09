@@ -659,6 +659,12 @@ app.post('/api/native', (req, res) => {
   }
 });
 
+// QRコード生成キャッシュ（URL不変時は再エンコードをスキップしてCPU負荷を削減）
+let cachedLocalQrUrl = '';
+let cachedLocalQrDataUrl = '';
+let cachedTunnelQrUrl = '';
+let cachedTunnelQrDataUrl = '';
+
 app.get('/api/info', async (req, res) => {
   try {
     const primaryIp = getPrimaryIp();
@@ -667,19 +673,27 @@ app.get('/api/info', async (req, res) => {
     const localRemoteUrl = `http://${primaryIp}:${PORT}/`;
     const tunnelRemoteUrl = currentTunnelUrl ? `${currentTunnelUrl}/` : '';
 
-    const localQrDataUrl = await QRCode.toDataURL(localRemoteUrl, {
-      margin: 2,
-      width: 260,
-      color: { dark: '#181818', light: '#ffffff' }
-    });
-
-    let tunnelQrDataUrl = '';
-    if (tunnelRemoteUrl) {
-      tunnelQrDataUrl = await QRCode.toDataURL(tunnelRemoteUrl, {
+    if (localRemoteUrl !== cachedLocalQrUrl || !cachedLocalQrDataUrl) {
+      cachedLocalQrDataUrl = await QRCode.toDataURL(localRemoteUrl, {
         margin: 2,
         width: 260,
         color: { dark: '#181818', light: '#ffffff' }
       });
+      cachedLocalQrUrl = localRemoteUrl;
+    }
+    const localQrDataUrl = cachedLocalQrDataUrl;
+
+    let tunnelQrDataUrl = '';
+    if (tunnelRemoteUrl) {
+      if (tunnelRemoteUrl !== cachedTunnelQrUrl || !cachedTunnelQrDataUrl) {
+        cachedTunnelQrDataUrl = await QRCode.toDataURL(tunnelRemoteUrl, {
+          margin: 2,
+          width: 260,
+          color: { dark: '#181818', light: '#ffffff' }
+        });
+        cachedTunnelQrUrl = tunnelRemoteUrl;
+      }
+      tunnelQrDataUrl = cachedTunnelQrDataUrl;
     }
 
     let mobileCount = 0;

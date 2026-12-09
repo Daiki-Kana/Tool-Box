@@ -199,9 +199,7 @@
       right: 0;
       bottom: 0;
       z-index: 999999;
-      background: rgba(255, 255, 255, 0.98);
-      backdrop-filter: blur(28px);
-      -webkit-backdrop-filter: blur(28px);
+      background: rgba(255, 255, 255, 0.97);
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -3496,9 +3494,17 @@
     let directDragTimer = null;
     let isDirectDragging = false;
 
-    // アニメーションフレーム同期ループ (ディスプレイ更新周期に合わせて一定間隔で滑らかに送信)
+    // オンデマンド rAF 同期ループ (操作発生時のみ描画フレームに合わせてバッチ送信しアイドル時負荷をゼロ化)
+    let isTrackpadSyncScheduled = false;
+
+    function scheduleTrackpadSync() {
+      if (isTrackpadSyncScheduled) return;
+      isTrackpadSyncScheduled = true;
+      requestAnimationFrame(trackpadSyncLoop);
+    }
+
     function trackpadSyncLoop() {
-      // 整数ピクセル分を取り出して送信（roundで微小移動も直ちに送信しカクつき排除）
+      isTrackpadSyncScheduled = false;
       const moveX = Math.round(accumX);
       const moveY = Math.round(accumY);
 
@@ -3514,10 +3520,7 @@
         sendWsPayload({ type: 'mouse_scroll', delta: scrollY });
         accumScroll -= scrollY;
       }
-
-      requestAnimationFrame(trackpadSyncLoop);
     }
-    requestAnimationFrame(trackpadSyncLoop);
 
     if (trackpadSurface) {
       trackpadSurface.addEventListener('touchstart', (e) => {
@@ -3598,6 +3601,7 @@
 
               accumX += deltaX;
               accumY += deltaY;
+              scheduleTrackpadSync();
             }
           }
         } else if (touches.length === 2) {
@@ -3625,6 +3629,7 @@
 
             // ★ スクロール上下反転 (-=)
             accumScroll -= ((dy0 + dy1) / 2) * 1.6;
+            scheduleTrackpadSync();
           }
         }
       }, { passive: false });
@@ -4257,6 +4262,9 @@
     // --------------------------------------------------------------------------
     let socket = null;
     let wsKeepAliveTimer = null;
+    let wsPongTimeoutTimer = null;
+    let wsReconnectTimer = null;
+    let wsRetryCount = 0;
     const menuWsDot = document.getElementById('menuWsDot');
     const remoteWsDot = document.getElementById('remoteWsDot');
 
@@ -4274,6 +4282,11 @@
         return;
       }
 
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
+
       if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
         return;
       }
@@ -4285,6 +4298,7 @@
       }
 
       socket.addEventListener('open', () => {
+        wsRetryCount = 0;
         const isClient = isMobileClientContext();
 
         socket.send(JSON.stringify({
@@ -4294,7 +4308,7 @@
 
         updateWsIndicator(true);
 
-        // スマホ側でWebSocketが接続できた場合、WebRTC待機中であっても即時アンロックして操作可能にする
+        // スマホ側でWebSocketが接続できた場合、即時アンロックして操作可能にする
         if (isClient) {
           triggerPairingAnimation();
           try {
@@ -4302,20 +4316,36 @@
           } catch(e) {}
         }
 
-        // トンネル・モバイル回線でのサイレント切断を防ぐキープアライブ
+        // トンネル・モバイル回線でのサイレント切断（ゾンビ接続）を検知するキープアライブ
         if (wsKeepAliveTimer) clearInterval(wsKeepAliveTimer);
+        if (wsPongTimeoutTimer) clearTimeout(wsPongTimeoutTimer);
         wsKeepAliveTimer = setInterval(() => {
           if (socket && socket.readyState === WebSocket.OPEN) {
-            try { socket.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (e) {}
+            try {
+              socket.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+              if (wsPongTimeoutTimer) clearTimeout(wsPongTimeoutTimer);
+              wsPongTimeoutTimer = setTimeout(() => {
+                // 6秒以内にpongが返らない場合はハーフオープンとみなし再接続
+                if (socket && socket.readyState === WebSocket.OPEN) {
+                  try { socket.close(); } catch (e) {}
+                }
+              }, 6000);
+            } catch (e) {}
           }
-        }, 20000);
+        }, 10000);
 
         requestWakeLock();
       });
 
       socket.addEventListener('message', async (event) => {
+        // サーバーから何らかのメッセージを受信したらゾンビ検知タイマーをリセット
+        if (wsPongTimeoutTimer) {
+          clearTimeout(wsPongTimeoutTimer);
+          wsPongTimeoutTimer = null;
+        }
         try {
           const msg = JSON.parse(event.data);
+          if (msg.type === 'pong') return;
           // トンネルURLが再発行された際にQRコードをリアルタイム自動更新
           if (msg.type === 'tunnel_update') {
             if (!serverInfo) serverInfo = {};
@@ -4352,9 +4382,15 @@
           clearInterval(wsKeepAliveTimer);
           wsKeepAliveTimer = null;
         }
+        if (wsPongTimeoutTimer) {
+          clearTimeout(wsPongTimeoutTimer);
+          wsPongTimeoutTimer = null;
+        }
         updateWsIndicator(false);
         if (!isStaticHost || cfg.hasCustomServer) {
-          setTimeout(connectWebSocket, 2000);
+          const delay = Math.min(10000, 1000 * Math.pow(2, wsRetryCount));
+          wsRetryCount = Math.min(wsRetryCount + 1, 4);
+          wsReconnectTimer = setTimeout(connectWebSocket, delay);
         }
       });
 
@@ -4494,21 +4530,17 @@
       if (typeof isPeerHost !== 'undefined' && isPeerHost) return;
       if (!connBlocker) return;
 
-      // 接続完了状態に切り替え、1.4秒のワイヤーアニメーションをリフロー再描画
-      connBlocker.classList.remove('hidden');
-      connBlocker.classList.remove('state-connected');
-      void connBlocker.offsetWidth; // リフロー強制
-      requestAnimationFrame(() => {
-        connBlocker.classList.add('state-connected');
-      });
+      // 接続確立直後から操作をブロックしないよう、即座にpointer-eventsを透過させて素早くフェードアウト
+      connBlocker.style.pointerEvents = 'none';
+      connBlocker.classList.add('state-connected');
 
       if (navigator.vibrate) try { navigator.vibrate([40, 70, 45]); } catch (e) {}
 
-      // 1.4秒ワイヤーアニメーション＋中央チェックマーク出現後、約2.1秒でフェードアウトして操作アンロック
       clearTimeout(blockerTimeout);
       blockerTimeout = setTimeout(() => {
         connBlocker.classList.add('hidden');
-      }, 2100);
+        connBlocker.style.pointerEvents = '';
+      }, 450);
     }
 
     // スマホとPCのペアリングが成立した瞬間のみに発火させる
@@ -5457,14 +5489,20 @@
     renderTimerUI();
     const isStatic = checkIsStaticHost();
     const cfg = getTargetServerConfig();
+    const hasRoomParam = new URLSearchParams(window.location.search).has('room');
+    const isMobileCtx = isMobileClientContext();
+
     if (!isStatic || cfg.hasCustomServer) {
-      loadServerInfo();
-      const infoInterval = setInterval(async () => {
-        await loadServerInfo();
-        if (serverInfo && serverInfo.hasTunnel) clearInterval(infoInterval);
-      }, 2000);
+      // スマホ側は不要な/api/infoポーリングを行わずWebSocketのみ接続
+      if (!isMobileCtx) {
+        loadServerInfo();
+        const infoInterval = setInterval(async () => {
+          await loadServerInfo();
+          if (serverInfo && serverInfo.hasTunnel) clearInterval(infoInterval);
+        }, 2000);
+      }
       connectWebSocket();
-    } else if (!isMobileClientContext()) {
+    } else if (!isMobileCtx) {
       // 静的ホスト上のPC表示時でも、ローカルサーバー(127.0.0.1:3000)のトンネルURLを取得してQRへ付与する
       loadServerInfo();
       const infoInterval = setInterval(async () => {
@@ -5472,8 +5510,12 @@
         if (serverInfo && serverInfo.hasTunnel) clearInterval(infoInterval);
       }, 2000);
     }
+
     connectNativeServer();
-    initWebRTCPeer();
+    // サーバー(WebSocket)経由時は不要なPeerJSシグナリング競合を避け、P2P専用(?room=またはサーバー未接続静的ホスト)時のみ起動
+    if (hasRoomParam || (isStatic && !cfg.hasCustomServer)) {
+      initWebRTCPeer();
+    }
     requestWakeLock();
   </script>
 </body>

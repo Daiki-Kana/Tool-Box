@@ -145,17 +145,17 @@ class LinuxUInputDevice:
     def press_key(self, code):
         self.emit(EV_KEY, code, 1)
         self.syn()
-        time.sleep(0.025)
+        time.sleep(0.008)
         self.emit(EV_KEY, code, 0)
         self.syn()
 
     def combo_ctrl(self, code):
         self.emit(EV_KEY, KEY_LEFTCTRL, 1)
         self.syn()
-        time.sleep(0.02)
+        time.sleep(0.008)
         self.emit(EV_KEY, code, 1)
         self.syn()
-        time.sleep(0.03)
+        time.sleep(0.012)
         self.emit(EV_KEY, code, 0)
         self.syn()
         time.sleep(0.02)

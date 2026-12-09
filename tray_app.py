@@ -144,6 +144,8 @@ class TrayPopupWindow(QtWidgets.QWidget):
         self.poller = poller
         self.active_tab = "tunnel"
         self.latest_info = {}
+        self._cached_qr_url = ""
+        self._cached_qr_pixmap = None
 
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
@@ -364,7 +366,8 @@ class TrayPopupWindow(QtWidgets.QWidget):
 
     def update_info(self, info: dict):
         self.latest_info = info
-        self.render_info()
+        if self.isVisible():
+            self.render_info()
 
     def render_info(self):
         online = bool(self.latest_info.get("_online"))
@@ -401,7 +404,9 @@ class TrayPopupWindow(QtWidgets.QWidget):
         metrics = self.url_label.fontMetrics()
         self.url_label.setText(metrics.elidedText(url or "--", QtCore.Qt.TextElideMode.ElideMiddle, 175))
 
-        if qr_data_url.startswith("data:image/png;base64,"):
+        if qr_data_url == self._cached_qr_url and self._cached_qr_pixmap is not None:
+            self.qr_label.setPixmap(self._cached_qr_pixmap)
+        elif qr_data_url.startswith("data:image/png;base64,"):
             b64 = qr_data_url.split(",", 1)[1]
             pixmap = QtGui.QPixmap()
             if pixmap.loadFromData(base64.b64decode(b64), "PNG"):
@@ -410,9 +415,12 @@ class TrayPopupWindow(QtWidgets.QWidget):
                     QtCore.Qt.AspectRatioMode.KeepAspectRatio,
                     QtCore.Qt.TransformationMode.SmoothTransformation,
                 )
+                self._cached_qr_url = qr_data_url
+                self._cached_qr_pixmap = scaled
                 self.qr_label.setPixmap(scaled)
 
     def show_near_cursor_or_corner(self):
+        self.render_info()
         screen = QtGui.QGuiApplication.screenAt(QtGui.QCursor.pos()) or QtGui.QGuiApplication.primaryScreen()
         geo = screen.availableGeometry()
         self.adjustSize()
@@ -441,6 +449,7 @@ class WebSlideSwitchTrayApp:
         self.server_proc = None
         self.last_start_attempt = 0.0
         self.last_error = ""
+        self._last_tray_state = None
 
         self.poller = ServerPoller()
         self.popup = TrayPopupWindow(self.poller)
@@ -551,17 +560,21 @@ class WebSlideSwitchTrayApp:
     def _on_info_updated(self, info: dict):
         online = bool(info.get("_online"))
         mobile_count = int(info.get("mobileCount") or 0)
-        self.tray.setIcon(create_tray_icon(mobile_count > 0, online))
+        tray_state = (mobile_count > 0, online)
+        if tray_state != self._last_tray_state:
+            self._last_tray_state = tray_state
+            self.tray.setIcon(create_tray_icon(mobile_count > 0, online))
+            if not online:
+                self.tray.setToolTip("WebSlideSwitch: Starting...")
+            elif mobile_count > 0:
+                self.tray.setToolTip(f"WebSlideSwitch: Connected ({mobile_count})")
+            else:
+                self.tray.setToolTip("WebSlideSwitch: Waiting")
         if not online:
             self._ensure_server_running()
             if self.last_error:
                 info = dict(info)
                 info["_error"] = self.last_error
-            self.tray.setToolTip("WebSlideSwitch: Starting...")
-        elif mobile_count > 0:
-            self.tray.setToolTip(f"WebSlideSwitch: Connected ({mobile_count})")
-        else:
-            self.tray.setToolTip("WebSlideSwitch: Waiting")
         self.popup.update_info(info)
 
     def quit_app(self):
