@@ -3636,12 +3636,15 @@
               // 滑らかで制御しやすい微細加速度 (急激な跳ね上がりやOS標準マウス加速との重複を防止)
               const accel = dist < 4 ? 1.0 : Math.min(1.4, 1.0 + (dist - 4) * 0.02);
 
-              // 1フレームあたりの最大飛び幅を安全にクランプ（急なタッチ飛びでのワープ防止）
-              const deltaX = Math.max(-100, Math.min(100, rawDx * sens * accel));
-              const deltaY = Math.max(-100, Math.min(100, rawDy * sens * accel));
+              // 1フレームあたりの最大飛び幅を安全にクランプし、軽いEMA平滑化で指ブレを抑制
+              const rawDeltaX = Math.max(-100, Math.min(100, rawDx * sens * accel));
+              const rawDeltaY = Math.max(-100, Math.min(100, rawDy * sens * accel));
+              const emaAlpha = 0.72;
+              prev.emaX = prev.emaX !== undefined ? (emaAlpha * rawDeltaX + (1 - emaAlpha) * prev.emaX) : rawDeltaX;
+              prev.emaY = prev.emaY !== undefined ? (emaAlpha * rawDeltaY + (1 - emaAlpha) * prev.emaY) : rawDeltaY;
 
-              accumX += deltaX;
-              accumY += deltaY;
+              accumX += prev.emaX;
+              accumY += prev.emaY;
               scheduleTrackpadSync();
             }
           }

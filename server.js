@@ -247,6 +247,11 @@ function flushNativeMouse() {
 }
 
 function queueNativeMouseMove(dx, dy) {
+  if (engineMode === 'linux_uinput') {
+    // Linux uinput側でマイクロステップ補間を行うため16ms溜め込みなしで即時転送
+    sendNativeMouse(`MOUSE_MOVE ${dx} ${dy}`);
+    return;
+  }
   pendingMouseDx += dx;
   pendingMouseDy += dy;
   if (!mouseFlushTimer) {

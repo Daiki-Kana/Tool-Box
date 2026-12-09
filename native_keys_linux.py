@@ -12,6 +12,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 # Linux uinput ioctl 定数 (x86_64)
@@ -224,6 +225,70 @@ class LinuxUInputDevice:
             self.fd = None
 
 
+class SmoothMouseSmoother:
+    """受信したマウス移動量を約250Hz（4ms間隔）のマイクロステップへ分割補間するワーカー"""
+
+    def __init__(self, dev: LinuxUInputDevice):
+        self.dev = dev
+        self._cond = threading.Condition()
+        self._pending_x = 0.0
+        self._pending_y = 0.0
+        self._running = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def enqueue(self, dx: int, dy: int):
+        if dx == 0 and dy == 0:
+            return
+        with self._cond:
+            self._pending_x += dx
+            self._pending_y += dy
+            self._cond.notify()
+
+    def flush(self):
+        with self._cond:
+            ix = int(round(self._pending_x))
+            iy = int(round(self._pending_y))
+            self._pending_x = 0.0
+            self._pending_y = 0.0
+        if ix != 0 or iy != 0:
+            self.dev.move_mouse(ix, iy)
+
+    def stop(self):
+        with self._cond:
+            self._running = False
+            self._cond.notify_all()
+
+    def _run(self):
+        while True:
+            with self._cond:
+                while self._running and abs(self._pending_x) < 0.5 and abs(self._pending_y) < 0.5:
+                    self._cond.wait()
+                if not self._running:
+                    break
+
+                # 残量の45%ずつ滑らかに消費（微小残量は1px単位で取り切る）
+                sx = self._take_step(self._pending_x)
+                sy = self._take_step(self._pending_y)
+                self._pending_x -= sx
+                self._pending_y -= sy
+
+            if sx != 0 or sy != 0:
+                self.dev.move_mouse(sx, sy)
+            time.sleep(0.004)
+
+    @staticmethod
+    def _take_step(rem: float) -> int:
+        if abs(rem) < 0.5:
+            return 0
+        if abs(rem) <= 2.0:
+            return 1 if rem > 0 else -1
+        step = int(round(rem * 0.45))
+        if step == 0:
+            step = 1 if rem > 0 else -1
+        return step
+
+
 def main():
     try:
         dev = LinuxUInputDevice()
@@ -231,7 +296,10 @@ def main():
         print(f"NATIVE_KEY_ENGINE_ERROR: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
 
+    smoother = SmoothMouseSmoother(dev)
+
     def handle_signal(_signum, _frame):
+        smoother.stop()
         dev.close()
         sys.exit(0)
 
@@ -254,17 +322,21 @@ def main():
             elif line.startswith("MOUSE_MOVE "):
                 parts = line.split()
                 if len(parts) >= 3:
-                    dev.move_mouse(int(parts[1]), int(parts[2]))
+                    smoother.enqueue(int(parts[1]), int(parts[2]))
             elif line == "MOUSE_CLICK_LEFT":
+                smoother.flush()
                 dev.click_mouse(BTN_LEFT)
                 print("OK", flush=True)
             elif line == "MOUSE_CLICK_RIGHT":
+                smoother.flush()
                 dev.click_mouse(BTN_RIGHT)
                 print("OK", flush=True)
             elif line == "MOUSE_DRAG_START":
+                smoother.flush()
                 dev.set_mouse_button(BTN_LEFT, True)
                 print("OK", flush=True)
             elif line == "MOUSE_DRAG_END":
+                smoother.flush()
                 dev.set_mouse_button(BTN_LEFT, False)
                 print("OK", flush=True)
             elif line.startswith("MOUSE_SCROLL "):
@@ -292,6 +364,7 @@ def main():
                     dev.press_key(SPECIAL_KEY_MAP[key_name])
                     print("OK", flush=True)
     finally:
+        smoother.stop()
         dev.close()
 
 
