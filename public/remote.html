@@ -4028,9 +4028,14 @@
       const isStaticHost = checkIsStaticHost();
 
       let rawServer = urlParams.get('server') || '';
-      // localhost以外（Vercel等の静的ホスト）でのみlocalStorageのカスタムサーバーを使用
+      // localhost以外（静的ホスト等）でのみlocalStorageのカスタムサーバーを使用（使い捨てtrycloudflare.comは除外）
       if (!rawServer && !isLocalHost) {
-        rawServer = localStorage.getItem('wss_server_target') || '';
+        const savedTarget = localStorage.getItem('wss_server_target') || '';
+        if (savedTarget.includes('trycloudflare.com')) {
+          localStorage.removeItem('wss_server_target');
+        } else {
+          rawServer = savedTarget;
+        }
       }
       if (!rawServer && !isStaticHost) {
         rawServer = window.location.origin;
@@ -4046,7 +4051,7 @@
           const u = new URL(httpOrigin);
           const isSecure = u.protocol === 'https:';
           const wsUrl = `${isSecure ? 'wss:' : 'ws:'}//${u.host}`;
-          if (!isLocalHost) {
+          if (!isLocalHost && !u.hostname.includes('trycloudflare.com')) {
             localStorage.setItem('wss_server_target', u.origin);
           }
           return {
@@ -5556,8 +5561,8 @@
     }
 
     connectNativeServer();
-    // サーバー(WebSocket)経由時は不要なPeerJSシグナリング競合を避け、P2P専用(?room=またはサーバー未接続静的ホスト)時のみ起動
-    if (hasRoomParam || (isStatic && !cfg.hasCustomServer)) {
+    // サーバー直接アクセス時はWebSocket一本化、静的ホストや?room=指定時はP2Pも有効化
+    if (hasRoomParam || isStatic) {
       initWebRTCPeer();
     }
     requestWakeLock();
