@@ -368,13 +368,29 @@ function broadcastTunnelUpdate() {
   }
 }
 
-function onTunnelUrlReady(rawUrl) {
+async function waitForTunnelReachable(baseUrl, maxAttempts = 8) {
+  for (let i = 0; i < maxAttempts; i++) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`${baseUrl}/api/info`, { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) return true;
+    } catch (e) {}
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return false;
+}
+
+async function onTunnelUrlReady(rawUrl) {
   const cleanUrl = String(rawUrl || '').replace(/\/$/, '');
   if (!cleanUrl || cleanUrl === currentTunnelUrl) return;
+  console.log(`[Cloudflare] トンネルURL疎通確認中: ${cleanUrl}/`);
+  await waitForTunnelReachable(cleanUrl);
   currentTunnelUrl = cleanUrl;
   tunnelRetryCount = 0;
   console.log('================================================================');
-  console.log('  [Cloudflare] トンネルURLが正常に発行されました:');
+  console.log('  [Cloudflare] トンネルURLが正常に開通しました:');
   console.log(`  👉 ${currentTunnelUrl}/`);
   console.log('  【スマホのカメラで下記QRコードを読み取れば即座に操作可能】');
   console.log('================================================================');

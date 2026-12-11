@@ -4024,12 +4024,25 @@
     // --------------------------------------------------------------------------
     function getTargetServerConfig() {
       const urlParams = new URLSearchParams(window.location.search);
+      const isTunnelHost = window.location.hostname.includes('trycloudflare.com');
       const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
       const isStaticHost = checkIsStaticHost();
 
+      // トンネルまたはローカルサーバー上で開いている場合は、常に自分自身のオリジンへ接続する
+      if (isTunnelHost || isLocalHost) {
+        try { localStorage.removeItem('wss_server_target'); } catch (e) {}
+        const isHttps = window.location.protocol === 'https:';
+        return {
+          httpOrigin: window.location.origin,
+          wsUrl: `${isHttps ? 'wss:' : 'ws:'}//${window.location.host}`,
+          host: window.location.host,
+          hasCustomServer: false
+        };
+      }
+
       let rawServer = urlParams.get('server') || '';
-      // localhost以外（静的ホスト等）でのみlocalStorageのカスタムサーバーを使用（使い捨てtrycloudflare.comは除外）
-      if (!rawServer && !isLocalHost) {
+      // 静的ホスト上でのみlocalStorageのカスタムサーバーを使用（使い捨てtrycloudflare.comは除外）
+      if (!rawServer) {
         const savedTarget = localStorage.getItem('wss_server_target') || '';
         if (savedTarget.includes('trycloudflare.com')) {
           localStorage.removeItem('wss_server_target');
@@ -4595,9 +4608,6 @@
     // スマホとPCのペアリングが成立した瞬間のみに発火させる
     function triggerPairingAnimation() {
       const now = Date.now();
-      const isWaitingBlocker = connBlocker && !connBlocker.classList.contains('hidden') && !connBlocker.classList.contains('state-connected');
-      // 待機ブロッカー表示中（?room=接続直後など）は1秒以内の高速接続でも確実に解除するためスキップしない
-      if (!isWaitingBlocker && now - pageLoadTimestamp < 1000) return;
       if (now - lastPairingAnimTime < 2200) return;
       lastPairingAnimTime = now;
 

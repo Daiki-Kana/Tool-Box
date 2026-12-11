@@ -212,33 +212,7 @@ class TrayPopupWindow(QtWidgets.QWidget):
         head.addWidget(self.btn_close)
         layout.addLayout(head)
 
-        # 2. 接続経路タブ（Cloud Tunnel / Local Wi-Fi）
-        tab_bar = QtWidgets.QFrame()
-        tab_bar.setObjectName("TabBar")
-        tab_layout = QtWidgets.QHBoxLayout(tab_bar)
-        tab_layout.setContentsMargins(4, 4, 4, 4)
-        tab_layout.setSpacing(4)
-
-        self.btn_tab_tunnel = QtWidgets.QPushButton()
-        self.btn_tab_tunnel.setObjectName("TabBtn")
-        self.btn_tab_tunnel.setFixedHeight(34)
-        self.btn_tab_tunnel.setCheckable(True)
-        self.btn_tab_tunnel.setChecked(True)
-        self.btn_tab_tunnel.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_tab_tunnel.clicked.connect(lambda: self.set_tab("tunnel"))
-
-        self.btn_tab_local = QtWidgets.QPushButton()
-        self.btn_tab_local.setObjectName("TabBtn")
-        self.btn_tab_local.setFixedHeight(34)
-        self.btn_tab_local.setCheckable(True)
-        self.btn_tab_local.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_tab_local.clicked.connect(lambda: self.set_tab("local"))
-
-        tab_layout.addWidget(self.btn_tab_tunnel)
-        tab_layout.addWidget(self.btn_tab_local)
-        layout.addWidget(tab_bar)
-
-        # 3. QR コード表示エリア
+        # 2. QR コード表示エリア（Cloudflare トンネル専用）
         qr_wrap = QtWidgets.QFrame()
         qr_wrap.setObjectName("QrWrap")
         qr_layout = QtWidgets.QVBoxLayout(qr_wrap)
@@ -328,19 +302,6 @@ class TrayPopupWindow(QtWidgets.QWidget):
                 background: #E4E4E7;
             }
         """)
-        self._update_tab_icons()
-
-    def _update_tab_icons(self):
-        tunnel_active = self.active_tab == "tunnel"
-        self.btn_tab_tunnel.setChecked(tunnel_active)
-        self.btn_tab_local.setChecked(not tunnel_active)
-        self.btn_tab_tunnel.setIcon(render_svg_icon(SVG_CLOUD, "#FFFFFF" if tunnel_active else "#71717A", 17))
-        self.btn_tab_local.setIcon(render_svg_icon(SVG_WIFI, "#FFFFFF" if not tunnel_active else "#71717A", 17))
-
-    def set_tab(self, tab: str):
-        self.active_tab = "local" if tab == "local" else "tunnel"
-        self._update_tab_icons()
-        self.render_info()
 
     def _on_refresh_clicked(self):
         self.btn_refresh.setEnabled(False)
@@ -360,9 +321,7 @@ class TrayPopupWindow(QtWidgets.QWidget):
     def _current_url(self) -> str:
         if not self.latest_info.get("_online"):
             return ""
-        if self.active_tab == "tunnel":
-            return self.latest_info.get("tunnelRemoteUrl") or self.latest_info.get("localRemoteUrl") or ""
-        return self.latest_info.get("localRemoteUrl") or ""
+        return self.latest_info.get("tunnelRemoteUrl") or ""
 
     def update_info(self, info: dict):
         self.latest_info = info
@@ -388,18 +347,14 @@ class TrayPopupWindow(QtWidgets.QWidget):
             self.status_dot.setPixmap(render_status_dot("#18181B", 8))
             self.status_label.setText("Waiting")
 
-        if self.active_tab == "tunnel":
-            qr_data_url = self.latest_info.get("tunnelQrDataUrl") or ""
-            url = self.latest_info.get("tunnelRemoteUrl") or ""
-            if not qr_data_url:
-                # トンネル取得中
-                self.qr_label.setPixmap(QtGui.QPixmap())
-                self.qr_label.setText("Connecting Tunnel...")
-                self.url_label.setText(self.latest_info.get("localRemoteUrl") or "--")
-                return
-        else:
-            qr_data_url = self.latest_info.get("localQrDataUrl") or ""
-            url = self.latest_info.get("localRemoteUrl") or ""
+        qr_data_url = self.latest_info.get("tunnelQrDataUrl") or ""
+        url = self.latest_info.get("tunnelRemoteUrl") or ""
+        if not qr_data_url:
+            # トンネル開通待ち
+            self.qr_label.setPixmap(QtGui.QPixmap())
+            self.qr_label.setText("Connecting Tunnel...")
+            self.url_label.setText("--")
+            return
 
         metrics = self.url_label.fontMetrics()
         self.url_label.setText(metrics.elidedText(url or "--", QtCore.Qt.TextElideMode.ElideMiddle, 175))
