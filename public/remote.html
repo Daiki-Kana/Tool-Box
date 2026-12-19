@@ -3247,6 +3247,8 @@
     let wsCameraFrameTimer = null;
     let wsCameraCanvas = null;
     let wsCameraCtx = null;
+    let wsCameraEncoding = false;
+    let wsCameraLoopGen = 0;
 
     function startWsCameraFrameLoop() {
       stopWsCameraFrameLoop();
@@ -3254,12 +3256,32 @@
         wsCameraCanvas = document.createElement('canvas');
         wsCameraCtx = wsCameraCanvas.getContext('2d');
       }
-      wsCameraFrameTimer = setInterval(() => {
-        if (!isCameraStreaming || !liveCameraVideo || !socket || socket.readyState !== WebSocket.OPEN) return;
-        if (liveCameraVideo.readyState < 2 || !liveCameraVideo.videoWidth) return;
-        // 送信バッファ詰まり防止（256KB以上滞留時はフレームを間引く）
-        if (socket.bufferedAmount > 262144) return;
+      const myGen = ++wsCameraLoopGen;
+      const MIN_FRAME_INTERVAL_MS = 50; // 最大約20fpsで低遅延と帯域負荷を両立
+      const MAX_BUFFERED_BYTES = 32768; // 送信バッファ滞留上限（32KB超はフレーム破棄して遅延蓄積を防止）
 
+      const scheduleNext = (delayMs) => {
+        if (myGen !== wsCameraLoopGen) return;
+        wsCameraFrameTimer = setTimeout(sendNextFrame, Math.max(0, delayMs));
+      };
+
+      const sendNextFrame = () => {
+        if (myGen !== wsCameraLoopGen) return;
+        if (!isCameraStreaming || !liveCameraVideo || !socket || socket.readyState !== WebSocket.OPEN) {
+          scheduleNext(MIN_FRAME_INTERVAL_MS);
+          return;
+        }
+        if (liveCameraVideo.readyState < 2 || !liveCameraVideo.videoWidth) {
+          scheduleNext(MIN_FRAME_INTERVAL_MS);
+          return;
+        }
+        // 前フレームのエンコード中または送信バッファ滞留中はスキップして最新映像を優先
+        if (wsCameraEncoding || socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+          scheduleNext(20);
+          return;
+        }
+
+        const startedAt = performance.now();
         const targetW = 640;
         const targetH = Math.max(240, Math.round((liveCameraVideo.videoHeight / liveCameraVideo.videoWidth) * targetW));
         if (wsCameraCanvas.width !== targetW || wsCameraCanvas.height !== targetH) {
@@ -3267,16 +3289,30 @@
           wsCameraCanvas.height = targetH;
         }
         wsCameraCtx.drawImage(liveCameraVideo, 0, 0, targetW, targetH);
-        try {
-          const dataUrl = wsCameraCanvas.toDataURL('image/jpeg', 0.6);
-          socket.send(JSON.stringify({ type: 'camera_frame', data: dataUrl }));
-        } catch (e) {}
-      }, 66);
+        wsCameraEncoding = true;
+
+        wsCameraCanvas.toBlob((blob) => {
+          wsCameraEncoding = false;
+          if (myGen !== wsCameraLoopGen || !isCameraStreaming) return;
+          if (blob && socket && socket.readyState === WebSocket.OPEN && socket.bufferedAmount <= MAX_BUFFERED_BYTES) {
+            try {
+              // Base64+JSONの約1.33倍膨張を避けるためJPEGバイナリをそのまま送信
+              socket.send(blob);
+            } catch (e) {}
+          }
+          const elapsed = performance.now() - startedAt;
+          scheduleNext(MIN_FRAME_INTERVAL_MS - elapsed);
+        }, 'image/jpeg', 0.55);
+      };
+
+      sendNextFrame();
     }
 
     function stopWsCameraFrameLoop() {
+      wsCameraLoopGen++;
+      wsCameraEncoding = false;
       if (wsCameraFrameTimer) {
-        clearInterval(wsCameraFrameTimer);
+        clearTimeout(wsCameraFrameTimer);
         wsCameraFrameTimer = null;
       }
     }

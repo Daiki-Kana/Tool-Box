@@ -967,11 +967,17 @@ function pushCameraFrameToMjpeg(jpegBuf) {
   const footer = Buffer.from('\r\n');
   for (const clientRes of mjpegClients) {
     try {
-      if (!clientRes.writableEnded) {
-        clientRes.write(header);
-        clientRes.write(jpegBuf);
-        clientRes.write(footer);
+      if (clientRes.writableEnded || clientRes.destroyed) {
+        mjpegClients.delete(clientRes);
+        continue;
       }
+      // 受信側で滞留している場合は古いフレームを破棄して遅延蓄積を防止
+      if (clientRes.writableNeedDrain || clientRes.writableLength > 65536) {
+        continue;
+      }
+      clientRes.write(header);
+      clientRes.write(jpegBuf);
+      clientRes.write(footer);
     } catch (e) {
       mjpegClients.delete(clientRes);
     }
@@ -979,6 +985,9 @@ function pushCameraFrameToMjpeg(jpegBuf) {
 }
 
 app.get('/api/camera-stream', (req, res) => {
+  if (req.socket && typeof req.socket.setNoDelay === 'function') {
+    req.socket.setNoDelay(true);
+  }
   res.writeHead(200, {
     'Content-Type': 'multipart/x-mixed-replace; boundary=wssframe',
     'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -1212,8 +1221,17 @@ wss.on('connection', (ws, req) => {
 
   broadcastStatus();
 
-  ws.on('message', (message) => {
+  ws.on('message', (message, isBinary) => {
     ws.isAlive = true;
+    // バイナリ送信されたJPEGフレームをJSONパース無しで直接中継（低遅延）
+    if (isBinary) {
+      const jpegBuf = Buffer.isBuffer(message) ? message : Buffer.from(message);
+      if (jpegBuf.length >= 2 && jpegBuf[0] === 0xff && jpegBuf[1] === 0xd8) {
+        isCameraStreamActive = true;
+        pushCameraFrameToMjpeg(jpegBuf);
+      }
+      return;
+    }
     try {
       const data = JSON.parse(message.toString());
 

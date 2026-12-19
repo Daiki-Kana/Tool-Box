@@ -398,7 +398,7 @@ class TrayPopupWindow(QtWidgets.QWidget):
 
 class CameraPipWindow(QtWidgets.QWidget):
     """スマホからのライブカメラ映像をPC画面右下に最前面表示するボーダーレスPiP小窓"""
-    frame_received = QtCore.Signal(bytes)
+    frame_ready = QtCore.Signal()
     closed_by_user = QtCore.Signal()
 
     DEFAULT_WIDTH = 560
@@ -412,6 +412,10 @@ class CameraPipWindow(QtWidgets.QWidget):
         self._running = False
         self._drag_offset = None
         self._positioned = False
+        # 最新1フレームのみ保持し、描画キューの遅延蓄積を防止する
+        self._frame_lock = threading.Lock()
+        self._latest_jpeg = None
+        self._render_scheduled = False
 
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
@@ -457,7 +461,7 @@ class CameraPipWindow(QtWidgets.QWidget):
 
         root.addWidget(self.card)
         self._apply_window_geometry(reset_position=True)
-        self.frame_received.connect(self._render_frame)
+        self.frame_ready.connect(self._render_latest_frame)
 
     def _compute_pip_size(self, screen: QtGui.QScreen | None) -> tuple[int, int]:
         """画面サイズに応じて大きめ（最大560x360）のPiPサイズを算出する"""
@@ -501,9 +505,22 @@ class CameraPipWindow(QtWidgets.QWidget):
     def stop_stream(self):
         self._running = False
         self._positioned = False
+        with self._frame_lock:
+            self._latest_jpeg = None
+            self._render_scheduled = False
         self.hide()
         self.video_label.setPixmap(QtGui.QPixmap())
         self.video_label.setText("Connecting Camera...")
+
+    def _enqueue_latest_frame(self, jpeg: bytes):
+        should_emit = False
+        with self._frame_lock:
+            self._latest_jpeg = jpeg
+            if not self._render_scheduled:
+                self._render_scheduled = True
+                should_emit = True
+        if should_emit:
+            self.frame_ready.emit()
 
     def _stream_loop(self):
         while self._running:
@@ -512,28 +529,35 @@ class CameraPipWindow(QtWidgets.QWidget):
                 with urllib.request.urlopen(req, timeout=10.0) as resp:
                     buf = b""
                     while self._running:
-                        chunk = resp.read(4096)
+                        chunk = resp.read(32768)
                         if not chunk:
                             break
                         buf += chunk
+                        latest_in_chunk = None
                         while True:
                             start = buf.find(b"\xff\xd8")
                             if start == -1:
-                                if len(buf) > 65536:
+                                if len(buf) > 131072:
                                     buf = buf[-1024:]
                                 break
                             end = buf.find(b"\xff\xd9", start + 2)
                             if end == -1:
                                 break
-                            jpeg = buf[start : end + 2]
+                            latest_in_chunk = buf[start : end + 2]
                             buf = buf[end + 2 :]
-                            self.frame_received.emit(jpeg)
+                        # 複数フレームまとめて届いた場合は最新のみ描画する
+                        if latest_in_chunk is not None:
+                            self._enqueue_latest_frame(latest_in_chunk)
             except Exception:
                 if self._running:
                     time.sleep(0.5)
 
-    def _render_frame(self, jpeg: bytes):
-        if not self._running:
+    def _render_latest_frame(self):
+        with self._frame_lock:
+            jpeg = self._latest_jpeg
+            self._latest_jpeg = None
+            self._render_scheduled = False
+        if not self._running or not jpeg:
             return
         pix = QtGui.QPixmap()
         if pix.loadFromData(jpeg, "JPEG"):
