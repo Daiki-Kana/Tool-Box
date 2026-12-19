@@ -351,8 +351,13 @@ let cloudflaredProcess = null;
 let untunTunnel = null;
 let currentTunnelUrl = '';
 let isRestartingTunnel = false;
+let isStartingTunnel = false;
 let tunnelRetryCount = 0;
 let tunnelRestartTimer = null;
+let tunnelGeneration = 0;
+let tunnelHealthTimer = null;
+let tunnelHealthFailCount = 0;
+let isCheckingTunnelHealth = false;
 
 function broadcastTunnelUpdate() {
   const payload = JSON.stringify({
@@ -368,27 +373,81 @@ function broadcastTunnelUpdate() {
   }
 }
 
-async function waitForTunnelReachable(baseUrl, maxAttempts = 8) {
+async function probeTunnelOnce(baseUrl, timeoutMs = 4000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${baseUrl}/api/info`, {
+      signal: controller.signal,
+      cache: 'no-store'
+    });
+    return res.ok;
+  } catch (e) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function waitForTunnelReachable(baseUrl, maxAttempts = 12, expectedGen = tunnelGeneration) {
   for (let i = 0; i < maxAttempts; i++) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2000);
-      const res = await fetch(`${baseUrl}/api/info`, { signal: controller.signal });
-      clearTimeout(timer);
-      if (res.ok) return true;
-    } catch (e) {}
+    if (expectedGen !== tunnelGeneration || isRestartingTunnel) return false;
+    if (await probeTunnelOnce(baseUrl, 2500)) return true;
     await new Promise((r) => setTimeout(r, 1000));
   }
   return false;
 }
 
-async function onTunnelUrlReady(rawUrl) {
+function stopTunnelHealthCheck() {
+  if (tunnelHealthTimer) {
+    clearInterval(tunnelHealthTimer);
+    tunnelHealthTimer = null;
+  }
+  tunnelHealthFailCount = 0;
+  isCheckingTunnelHealth = false;
+}
+
+function startTunnelHealthCheck() {
+  stopTunnelHealthCheck();
+  tunnelHealthTimer = setInterval(async () => {
+    if (!currentTunnelUrl || isRestartingTunnel || isStartingTunnel || isCheckingTunnelHealth) return;
+    isCheckingTunnelHealth = true;
+    const targetUrl = currentTunnelUrl;
+    const expectedGen = tunnelGeneration;
+    try {
+      const ok = await probeTunnelOnce(targetUrl, 5000);
+      if (expectedGen !== tunnelGeneration || currentTunnelUrl !== targetUrl) return;
+      if (ok) {
+        tunnelHealthFailCount = 0;
+      } else {
+        tunnelHealthFailCount++;
+        console.warn(`[Cloudflare] トンネル死活確認失敗 (${tunnelHealthFailCount}/2): ${targetUrl}/`);
+        if (tunnelHealthFailCount >= 2) {
+          console.warn('[Cloudflare] トンネル切断または無効化を検知したため自動再起動します...');
+          restartCloudflareTunnel();
+        }
+      }
+    } finally {
+      isCheckingTunnelHealth = false;
+    }
+  }, 30000);
+}
+
+async function onTunnelUrlReady(rawUrl, expectedGen = tunnelGeneration) {
   const cleanUrl = String(rawUrl || '').replace(/\/$/, '');
   if (!cleanUrl || cleanUrl === currentTunnelUrl) return;
+  if (expectedGen !== tunnelGeneration || isRestartingTunnel) return;
   console.log(`[Cloudflare] トンネルURL疎通確認中: ${cleanUrl}/`);
-  await waitForTunnelReachable(cleanUrl);
+  const reachable = await waitForTunnelReachable(cleanUrl, 12, expectedGen);
+  if (expectedGen !== tunnelGeneration || isRestartingTunnel) return;
+  if (!reachable) {
+    console.warn(`[Cloudflare] トンネルURLの疎通確認に失敗しました (${cleanUrl}/)。再起動します...`);
+    restartCloudflareTunnel();
+    return;
+  }
   currentTunnelUrl = cleanUrl;
   tunnelRetryCount = 0;
+  tunnelHealthFailCount = 0;
   console.log('================================================================');
   console.log('  [Cloudflare] トンネルURLが正常に開通しました:');
   console.log(`  👉 ${currentTunnelUrl}/`);
@@ -398,6 +457,7 @@ async function onTunnelUrlReady(rawUrl) {
     if (!err && qr) console.log(qr);
   });
   broadcastTunnelUpdate();
+  startTunnelHealthCheck();
 }
 
 // OSに応じた実行可能な cloudflared バイナリを解決
@@ -432,6 +492,8 @@ function scheduleTunnelRetry() {
 }
 
 async function stopActiveTunnel() {
+  tunnelGeneration++;
+  stopTunnelHealthCheck();
   if (tunnelRestartTimer) {
     clearTimeout(tunnelRestartTimer);
     tunnelRestartTimer = null;
@@ -441,45 +503,59 @@ async function stopActiveTunnel() {
     cloudflaredProcess = null;
   }
   if (untunTunnel) {
-    try { await untunTunnel.close(); } catch (e) {}
+    const activeUntun = untunTunnel;
     untunTunnel = null;
+    try {
+      await Promise.race([
+        activeUntun.close(),
+        new Promise((r) => setTimeout(r, 3000))
+      ]);
+    } catch (e) {}
   }
 }
 
 async function startCloudflareTunnel() {
+  if (isStartingTunnel || isRestartingTunnel) return;
+  isStartingTunnel = true;
+  const myGen = ++tunnelGeneration;
   const binPath = resolveCloudflaredBinary();
 
   // 1. 直接実行可能な cloudflared バイナリがある場合（http2固定で接続安定化）
   if (binPath) {
     try {
       console.log(`[Cloudflare] クイックトンネルを起動しています (${path.basename(binPath)})...`);
-      cloudflaredProcess = spawn(binPath, [
+      const proc = spawn(binPath, [
         'tunnel',
         '--protocol', 'http2',
         '--no-autoupdate',
         '--url', `http://localhost:${PORT}`
       ]);
+      cloudflaredProcess = proc;
 
       const handleOutput = (data) => {
+        if (myGen !== tunnelGeneration) return;
         const text = data.toString();
         const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
-        if (match) onTunnelUrlReady(match[0]);
+        if (match) onTunnelUrlReady(match[0], myGen);
       };
 
-      cloudflaredProcess.stdout.on('data', handleOutput);
-      cloudflaredProcess.stderr.on('data', handleOutput);
+      proc.stdout.on('data', handleOutput);
+      proc.stderr.on('data', handleOutput);
 
-      cloudflaredProcess.on('exit', (code) => {
+      proc.on('exit', (code) => {
+        if (myGen !== tunnelGeneration) return;
         console.warn(`[Cloudflare] トンネルが終了しました (code: ${code})。再接続を試みます...`);
         cloudflaredProcess = null;
+        stopTunnelHealthCheck();
         currentTunnelUrl = '';
         broadcastTunnelUpdate();
         scheduleTunnelRetry();
       });
 
-      cloudflaredProcess.on('error', (err) => {
+      proc.on('error', (err) => {
         console.error('[Cloudflare] プロセスエラー:', err.message);
       });
+      isStartingTunnel = false;
       return;
     } catch (err) {
       console.error('[Cloudflare] バイナリ起動エラー:', err.message);
@@ -490,31 +566,47 @@ async function startCloudflareTunnel() {
   try {
     console.log('[Cloudflare] untun 経由でクイックトンネルを起動しています...');
     const { startTunnel } = await import('untun');
+    if (myGen !== tunnelGeneration || isRestartingTunnel) return;
     const tunnel = await startTunnel({
       url: `http://localhost:${PORT}`,
       acceptCloudflareNotice: true,
       extraArgs: ['--protocol', 'http2', '--no-autoupdate']
     });
+    if (myGen !== tunnelGeneration || isRestartingTunnel) {
+      if (tunnel && typeof tunnel.close === 'function') {
+        try { await Promise.race([tunnel.close(), new Promise((r) => setTimeout(r, 2000))]); } catch (e) {}
+      }
+      return;
+    }
     if (!tunnel) {
       throw new Error('untun startTunnel が null を返しました');
     }
     untunTunnel = tunnel;
     const url = await tunnel.getURL();
+    if (myGen !== tunnelGeneration || isRestartingTunnel) return;
     if (url) {
-      onTunnelUrlReady(url);
-    } else {
-      throw new Error('トンネルURLを取得できませんでした');
+      isStartingTunnel = false;
+      onTunnelUrlReady(url, myGen);
+      return;
     }
+    throw new Error('トンネルURLを取得できませんでした');
   } catch (err) {
+    if (myGen !== tunnelGeneration) return;
     console.error('[Cloudflare] untun 起動エラー:', err.message);
+    stopTunnelHealthCheck();
     currentTunnelUrl = '';
     broadcastTunnelUpdate();
     scheduleTunnelRetry();
+  } finally {
+    if (myGen === tunnelGeneration) {
+      isStartingTunnel = false;
+    }
   }
 }
 
 // トンネル再起動関数
 async function restartCloudflareTunnel() {
+  if (isRestartingTunnel) return currentTunnelUrl;
   isRestartingTunnel = true;
   currentTunnelUrl = '';
   broadcastTunnelUpdate();
@@ -522,6 +614,7 @@ async function restartCloudflareTunnel() {
 
   await new Promise((r) => setTimeout(r, 800));
   isRestartingTunnel = false;
+  isStartingTunnel = false;
   startCloudflareTunnel();
 
   let attempts = 0;

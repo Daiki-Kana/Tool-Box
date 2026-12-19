@@ -4125,12 +4125,24 @@
               return;
             }
 
+            // 使い捨てtrycloudflare.comはlocalStorageへ保存せず直接遷移する
+            if (u.hostname.includes('trycloudflare.com')) {
+              try { localStorage.removeItem('wss_server_target'); } catch (e) {}
+              window.location.href = detectedUrl;
+              return;
+            }
+
             if (checkIsStaticHost()) {
               const nextUrl = new URL(`${window.location.origin}${window.location.pathname}`);
               if (roomParam) nextUrl.searchParams.set('room', roomParam);
               const isStaticTarget = u.hostname.endsWith('.vercel.app') || u.hostname.endsWith('.pages.dev') || u.hostname.endsWith('.github.io');
               const targetServer = serverParam || (!isStaticTarget ? u.origin : '');
               if (targetServer) {
+                if (targetServer.includes('trycloudflare.com')) {
+                  try { localStorage.removeItem('wss_server_target'); } catch (e) {}
+                  window.location.href = targetServer;
+                  return;
+                }
                 if (targetServer.startsWith('http://') && isCurrentHttps) {
                   window.location.href = detectedUrl;
                   return;
@@ -4617,7 +4629,11 @@
         }
       });
 
-      socket.addEventListener('error', () => {});
+      socket.addEventListener('error', () => {
+        if (socket && socket.readyState !== WebSocket.CLOSED) {
+          try { socket.close(); } catch (e) {}
+        }
+      });
     }
 
     const unconnectedNotice = document.getElementById('unconnectedNotice');
@@ -5174,15 +5190,25 @@
       });
     }
 
+    function ensureWsReconnected() {
+      const cfgVis = getTargetServerConfig();
+      if ((!checkIsStaticHost() || cfgVis.hasCustomServer) && (!socket || socket.readyState === WebSocket.CLOSED)) {
+        wsRetryCount = 0;
+        connectWebSocket();
+      }
+    }
+
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         if (isAwakeEnabled) requestWakeLock();
-        const cfgVis = getTargetServerConfig();
-        if ((!checkIsStaticHost() || cfgVis.hasCustomServer) && (!socket || socket.readyState === WebSocket.CLOSED)) {
-          connectWebSocket();
-        }
+        ensureWsReconnected();
       }
     });
+    window.addEventListener('pageshow', () => {
+      if (isAwakeEnabled) requestWakeLock();
+      ensureWsReconnected();
+    });
+    window.addEventListener('online', ensureWsReconnected);
 
     window.addEventListener('pointerdown', () => {
       if (isAwakeEnabled && (!wakeLock || wakeLock.released)) requestWakeLock();
