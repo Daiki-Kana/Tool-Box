@@ -350,9 +350,10 @@ class TrayPopupWindow(QtWidgets.QWidget):
         qr_data_url = self.latest_info.get("tunnelQrDataUrl") or ""
         url = self.latest_info.get("tunnelRemoteUrl") or ""
         if not qr_data_url:
-            # トンネル開通待ち
+            tunnel_err = self.latest_info.get("tunnelError") or ""
+            # トンネル開通待ち または レートリミット待機表示
             self.qr_label.setPixmap(QtGui.QPixmap())
-            self.qr_label.setText("Connecting Tunnel...")
+            self.qr_label.setText(tunnel_err if tunnel_err else "Connecting Tunnel...")
             self.url_label.setText("--")
             return
 

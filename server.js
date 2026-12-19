@@ -350,6 +350,7 @@ initNativeKeyEngine();
 let cloudflaredProcess = null;
 let untunTunnel = null;
 let currentTunnelUrl = '';
+let tunnelErrorMessage = '';
 let isRestartingTunnel = false;
 let isStartingTunnel = false;
 let tunnelRetryCount = 0;
@@ -358,6 +359,7 @@ let tunnelGeneration = 0;
 let tunnelHealthTimer = null;
 let tunnelHealthFailCount = 0;
 let isCheckingTunnelHealth = false;
+let lastTunnelRateLimited = false;
 
 function broadcastTunnelUpdate() {
   const payload = JSON.stringify({
@@ -381,19 +383,20 @@ async function probeTunnelOnce(baseUrl, timeoutMs = 4000) {
       signal: controller.signal,
       cache: 'no-store'
     });
-    return res.ok;
+    return { ok: res.ok, status: res.status };
   } catch (e) {
-    return false;
+    return { ok: false, status: 0, code: e?.cause?.code || e?.code || '' };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function waitForTunnelReachable(baseUrl, maxAttempts = 12, expectedGen = tunnelGeneration) {
+async function waitForTunnelReachable(baseUrl, maxAttempts = 3, expectedGen = tunnelGeneration) {
   for (let i = 0; i < maxAttempts; i++) {
     if (expectedGen !== tunnelGeneration || isRestartingTunnel) return false;
-    if (await probeTunnelOnce(baseUrl, 2500)) return true;
-    await new Promise((r) => setTimeout(r, 1000));
+    const probe = await probeTunnelOnce(baseUrl, 2000);
+    if (probe.ok) return true;
+    await new Promise((r) => setTimeout(r, 800));
   }
   return false;
 }
@@ -415,14 +418,17 @@ function startTunnelHealthCheck() {
     const targetUrl = currentTunnelUrl;
     const expectedGen = tunnelGeneration;
     try {
-      const ok = await probeTunnelOnce(targetUrl, 5000);
+      const probe = await probeTunnelOnce(targetUrl, 5000);
       if (expectedGen !== tunnelGeneration || currentTunnelUrl !== targetUrl) return;
-      if (ok) {
+      if (probe.ok) {
         tunnelHealthFailCount = 0;
       } else {
+        // Cloudflare明確エラー(530/404等)は2回連続、DNS未反映等は4回連続で再起動（誤爆ループ防止）
+        const isHardTunnelError = probe.status === 530 || probe.status === 404 || probe.status === 502;
+        const threshold = isHardTunnelError ? 2 : 4;
         tunnelHealthFailCount++;
-        console.warn(`[Cloudflare] トンネル死活確認失敗 (${tunnelHealthFailCount}/2): ${targetUrl}/`);
-        if (tunnelHealthFailCount >= 2) {
+        console.warn(`[Cloudflare] トンネル死活確認失敗 (${tunnelHealthFailCount}/${threshold}, status=${probe.status}): ${targetUrl}/`);
+        if (tunnelHealthFailCount >= threshold) {
           console.warn('[Cloudflare] トンネル切断または無効化を検知したため自動再起動します...');
           restartCloudflareTunnel();
         }
@@ -437,19 +443,19 @@ async function onTunnelUrlReady(rawUrl, expectedGen = tunnelGeneration) {
   const cleanUrl = String(rawUrl || '').replace(/\/$/, '');
   if (!cleanUrl || cleanUrl === currentTunnelUrl) return;
   if (expectedGen !== tunnelGeneration || isRestartingTunnel) return;
-  console.log(`[Cloudflare] トンネルURL疎通確認中: ${cleanUrl}/`);
-  const reachable = await waitForTunnelReachable(cleanUrl, 12, expectedGen);
+
+  // 短時間だけ疎通確認し、PC側DNS反映待ちでも自殺再起動せず即座にQRを公開する
+  console.log(`[Cloudflare] トンネルURL確認中: ${cleanUrl}/`);
+  await waitForTunnelReachable(cleanUrl, 3, expectedGen);
   if (expectedGen !== tunnelGeneration || isRestartingTunnel) return;
-  if (!reachable) {
-    console.warn(`[Cloudflare] トンネルURLの疎通確認に失敗しました (${cleanUrl}/)。再起動します...`);
-    restartCloudflareTunnel();
-    return;
-  }
+
   currentTunnelUrl = cleanUrl;
+  tunnelErrorMessage = '';
+  lastTunnelRateLimited = false;
   tunnelRetryCount = 0;
   tunnelHealthFailCount = 0;
   console.log('================================================================');
-  console.log('  [Cloudflare] トンネルURLが正常に開通しました:');
+  console.log('  [Cloudflare] トンネルURLが正常に発行されました:');
   console.log(`  👉 ${currentTunnelUrl}/`);
   console.log('  【スマホのカメラで下記QRコードを読み取れば即座に操作可能】');
   console.log('================================================================');
@@ -480,14 +486,37 @@ function resolveCloudflaredBinary() {
     if (found) return found;
   } catch (e) {}
 
+  // untun がキャッシュ済みの cloudflared バイナリを優先再利用（直接spawnで監視・エラー制御を確実化）
+  try {
+    const untunDir = path.join(os.tmpdir(), 'node-untun');
+    if (fs.existsSync(untunDir)) {
+      const bins = fs.readdirSync(untunDir)
+        .filter((name) => name.startsWith('cloudflared'))
+        .sort()
+        .reverse();
+      for (const name of bins) {
+        const candidate = path.join(untunDir, name);
+        try {
+          if (IS_WIN || fs.accessSync(candidate, fs.constants.X_OK) === undefined) {
+            return candidate;
+          }
+        } catch (e) {}
+      }
+    }
+  } catch (e) {}
+
   return null;
 }
 
-function scheduleTunnelRetry() {
+function scheduleTunnelRetry(isRateLimited = false) {
   if (isRestartingTunnel) return;
   if (tunnelRestartTimer) clearTimeout(tunnelRestartTimer);
-  const delayMs = Math.min(30000, 4000 * Math.pow(1.5, Math.min(tunnelRetryCount, 4)));
+  // 429 Too Many Requests時は長め(60〜120秒)に待機してレートリミット解除を待つ
+  const delayMs = isRateLimited
+    ? Math.min(180000, 60000 * Math.max(1, Math.min(tunnelRetryCount + 1, 3)))
+    : Math.min(30000, 5000 * Math.pow(1.5, Math.min(tunnelRetryCount, 4)));
   tunnelRetryCount++;
+  console.log(`[Cloudflare] ${Math.round(delayMs / 1000)}秒後に再接続を試みます...`);
   tunnelRestartTimer = setTimeout(startCloudflareTunnel, delayMs);
 }
 
@@ -537,6 +566,15 @@ async function startCloudflareTunnel() {
         const text = data.toString();
         const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
         if (match) onTunnelUrlReady(match[0], myGen);
+        if (text.includes('429 Too Many Requests') || text.includes('error code: 1015')) {
+          lastTunnelRateLimited = true;
+          tunnelErrorMessage = 'Rate limited (429). Retrying...';
+          console.error('[Cloudflare] レートリミット (429 / 1015) を検知しました。待機後に再試行します。');
+        }
+        if (text.includes('Unauthorized: Tunnel not found')) {
+          console.warn('[Cloudflare] トンネル無効化 (Tunnel not found) を検知したため再起動します...');
+          restartCloudflareTunnel();
+        }
       };
 
       proc.stdout.on('data', handleOutput);
@@ -544,12 +582,14 @@ async function startCloudflareTunnel() {
 
       proc.on('exit', (code) => {
         if (myGen !== tunnelGeneration) return;
+        const rateLimited = lastTunnelRateLimited;
+        lastTunnelRateLimited = false;
         console.warn(`[Cloudflare] トンネルが終了しました (code: ${code})。再接続を試みます...`);
         cloudflaredProcess = null;
         stopTunnelHealthCheck();
         currentTunnelUrl = '';
         broadcastTunnelUpdate();
-        scheduleTunnelRetry();
+        scheduleTunnelRetry(rateLimited);
       });
 
       proc.on('error', (err) => {
@@ -828,6 +868,7 @@ app.get('/api/info', async (req, res) => {
       tunnelRemoteUrl,
       tunnelQrDataUrl,
       hasTunnel: !!currentTunnelUrl,
+      tunnelError: tunnelErrorMessage,
       connectedClients: wss.clients.size,
       mobileCount,
       pcCount,
@@ -1264,6 +1305,9 @@ async function shutdownServer() {
 
 process.on('SIGINT', shutdownServer);
 process.on('SIGTERM', shutdownServer);
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server] 未処理のPromise拒否を捕捉しました:', reason?.message || reason);
+});
 
 // ------------------------------------------------------------------------------
 // 6. サーバーリッスン開始
