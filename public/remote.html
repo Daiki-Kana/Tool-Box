@@ -4125,8 +4125,8 @@
               return;
             }
 
-            // 使い捨てtrycloudflare.comはlocalStorageへ保存せず直接遷移する
-            if (u.hostname.includes('trycloudflare.com')) {
+            // 使い捨てtrycloudflare.comやTailscale Funnel(.ts.net)はlocalStorageへ保存せず直接遷移する
+            if (u.hostname.includes('trycloudflare.com') || u.hostname.endsWith('.ts.net')) {
               try { localStorage.removeItem('wss_server_target'); } catch (e) {}
               window.location.href = detectedUrl;
               return;
@@ -4138,7 +4138,7 @@
               const isStaticTarget = u.hostname.endsWith('.vercel.app') || u.hostname.endsWith('.pages.dev') || u.hostname.endsWith('.github.io');
               const targetServer = serverParam || (!isStaticTarget ? u.origin : '');
               if (targetServer) {
-                if (targetServer.includes('trycloudflare.com')) {
+                if (targetServer.includes('trycloudflare.com') || targetServer.includes('.ts.net')) {
                   try { localStorage.removeItem('wss_server_target'); } catch (e) {}
                   window.location.href = targetServer;
                   return;
@@ -4189,7 +4189,7 @@
       return host.endsWith('.vercel.app') ||
              host.endsWith('.pages.dev') ||
              host.endsWith('.github.io') ||
-             (host !== 'localhost' && host !== '127.0.0.1' && !host.includes('trycloudflare.com'));
+             (host !== 'localhost' && host !== '127.0.0.1' && !host.includes('trycloudflare.com') && !host.endsWith('.ts.net'));
     }
 
     // --------------------------------------------------------------------------
@@ -4197,7 +4197,7 @@
     // --------------------------------------------------------------------------
     function getTargetServerConfig() {
       const urlParams = new URLSearchParams(window.location.search);
-      const isTunnelHost = window.location.hostname.includes('trycloudflare.com');
+      const isTunnelHost = window.location.hostname.includes('trycloudflare.com') || window.location.hostname.endsWith('.ts.net');
       const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
       const isStaticHost = checkIsStaticHost();
 

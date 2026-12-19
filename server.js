@@ -350,6 +350,7 @@ initNativeKeyEngine();
 let cloudflaredProcess = null;
 let untunTunnel = null;
 let currentTunnelUrl = '';
+let tunnelMode = ''; // 'tailscale' | 'cloudflare' | ''
 let tunnelErrorMessage = '';
 let isRestartingTunnel = false;
 let isStartingTunnel = false;
@@ -410,6 +411,29 @@ function stopTunnelHealthCheck() {
   isCheckingTunnelHealth = false;
 }
 
+// Tailscale Funnel の公開 HTTPS URL を検出（有効時は Cloudflare Quick Tunnel より最優先）
+function resolveTailscaleFunnelUrl() {
+  try {
+    const out = execFileSync('tailscale', ['funnel', 'status', '--json'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000
+    });
+    const status = JSON.parse(out || '{}');
+    const allowFunnel = status && status.AllowFunnel ? status.AllowFunnel : {};
+    for (const [hostPort, enabled] of Object.entries(allowFunnel)) {
+      if (!enabled) continue;
+      // "fedra-lenovo.tail402633.ts.net:443" -> "https://fedra-lenovo.tail402633.ts.net"
+      const m = String(hostPort).match(/^([^:]+)(?::(\d+))?$/);
+      if (!m) continue;
+      const host = m[1].replace(/\.$/, '');
+      const port = m[2] || '443';
+      return port === '443' ? `https://${host}` : `https://${host}:${port}`;
+    }
+  } catch (e) {}
+  return '';
+}
+
 function startTunnelHealthCheck() {
   stopTunnelHealthCheck();
   tunnelHealthTimer = setInterval(async () => {
@@ -418,6 +442,27 @@ function startTunnelHealthCheck() {
     const targetUrl = currentTunnelUrl;
     const expectedGen = tunnelGeneration;
     try {
+      // Tailscale Funnel 利用時は Funnel 設定が維持されているか確認（無効化された場合のみ再解決）
+      if (tunnelMode === 'tailscale') {
+        const tsUrl = resolveTailscaleFunnelUrl();
+        if (tsUrl && tsUrl !== currentTunnelUrl) {
+          currentTunnelUrl = tsUrl;
+          broadcastTunnelUpdate();
+        } else if (!tsUrl) {
+          console.warn('[Tailscale] Funnel が無効化されたためトンネルを再検出します...');
+          restartCloudflareTunnel();
+        }
+        return;
+      }
+
+      // Cloudflare Quick Tunnel 利用時でも、後から Tailscale Funnel が有効化されたら自動昇格
+      const tsUrl = resolveTailscaleFunnelUrl();
+      if (tsUrl) {
+        console.log(`[Tailscale] Funnel を検出しました。切替先: ${tsUrl}/`);
+        restartCloudflareTunnel();
+        return;
+      }
+
       const probe = await probeTunnelOnce(targetUrl, 5000);
       if (expectedGen !== tunnelGeneration || currentTunnelUrl !== targetUrl) return;
       if (probe.ok) {
@@ -547,6 +592,31 @@ async function startCloudflareTunnel() {
   if (isStartingTunnel || isRestartingTunnel) return;
   isStartingTunnel = true;
   const myGen = ++tunnelGeneration;
+
+  // 0. Tailscale Funnel が有効なら最優先で使用（固定URL・429ゼロ・スマホアプリ不要）
+  const tailscaleUrl = resolveTailscaleFunnelUrl();
+  if (tailscaleUrl) {
+    tunnelMode = 'tailscale';
+    currentTunnelUrl = tailscaleUrl;
+    tunnelErrorMessage = '';
+    lastTunnelRateLimited = false;
+    tunnelRetryCount = 0;
+    tunnelHealthFailCount = 0;
+    console.log('================================================================');
+    console.log('  [Tailscale Funnel] 固定URLを検出しました:');
+    console.log(`  👉 ${currentTunnelUrl}/`);
+    console.log('  【スマホのカメラで下記QRコードを読み取れば即座に操作可能】');
+    console.log('================================================================');
+    QRCode.toString(`${currentTunnelUrl}/`, { type: 'terminal', small: true }, (err, qr) => {
+      if (!err && qr) console.log(qr);
+    });
+    broadcastTunnelUpdate();
+    startTunnelHealthCheck();
+    isStartingTunnel = false;
+    return;
+  }
+
+  tunnelMode = 'cloudflare';
   const binPath = resolveCloudflaredBinary();
 
   // 1. 直接実行可能な cloudflared バイナリがある場合（http2固定で接続安定化）
@@ -868,6 +938,7 @@ app.get('/api/info', async (req, res) => {
       tunnelRemoteUrl,
       tunnelQrDataUrl,
       hasTunnel: !!currentTunnelUrl,
+      tunnelMode,
       tunnelError: tunnelErrorMessage,
       connectedClients: wss.clients.size,
       mobileCount,
