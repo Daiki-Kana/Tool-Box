@@ -745,8 +745,15 @@ class WebSlideSwitchTrayApp:
 
 
 def main():
+    # KDE Wayland ネイティブでは Qt.Tool がタスクバーに表示され、右下座標配置も無視されやすいため
+    # XWayland (DISPLAY) が利用可能な場合は xcb を優先してシステムトレイのみに統一する
+    if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and "QT_QPA_PLATFORM" not in os.environ:
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("WebSlideSwitch")
+    app.setDesktopFileName("WebSlideSwitch")
+    app.setWindowIcon(create_tray_icon(False, True))
 
     lock_file = QtCore.QLockFile("/tmp/webslideswitch_tray.lock")
     lock_file.setStaleLockTime(0)
