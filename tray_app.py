@@ -596,6 +596,8 @@ class WebSlideSwitchTrayApp:
         self.last_start_attempt = 0.0
         self.last_error = ""
         self._last_tray_state = None
+        self._last_opened_image_id = None
+        self._last_browser_open_at = 0.0
 
         self.poller = ServerPoller()
         self.popup = TrayPopupWindow(self.poller)
@@ -728,6 +730,18 @@ class WebSlideSwitchTrayApp:
             self.camera_pip.start_stream()
         elif self.camera_pip.isVisible():
             self.camera_pip.stop_stream()
+        if online:
+            latest_image_id = int(info.get("latestImageId") or 0)
+            if self._last_opened_image_id is None:
+                # 起動直後は既存画像でブラウザを勝手に開かないよう現在値だけ記録
+                self._last_opened_image_id = latest_image_id
+            elif latest_image_id > self._last_opened_image_id:
+                self._last_opened_image_id = latest_image_id
+                now = time.monotonic()
+                # 複数枚連続送信時はタブ乱立を防ぐため5秒以内の重複オープンを抑制
+                if now - self._last_browser_open_at >= 5.0:
+                    self._last_browser_open_at = now
+                    webbrowser.open(f"http://127.0.0.1:{PORT}/received")
         self.popup.update_info(info)
 
     def _on_pip_closed_by_user(self):

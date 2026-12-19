@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Received</title>
+  <style>
+    :root {
+      --bg: #f4f4f5;
+      --surface: #ffffff;
+      --surface-muted: #e4e4e7;
+      --ink: #111113;
+      --ink-soft: #71717a;
+      --accent: #111113;
+      --ok: #16a34a;
+      --radius: 20px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 18px 24px;
+      background: rgba(244, 244, 245, 0.85);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #a1a1aa;
+      transition: background 0.2s ease;
+    }
+
+    .dot.online {
+      background: #22c55e;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .icon-btn {
+      width: 40px;
+      height: 40px;
+      border: none;
+      border-radius: 12px;
+      background: var(--surface);
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      text-decoration: none;
+      transition: transform 0.12s ease, background 0.15s ease, color 0.15s ease;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+    }
+
+    .icon-btn:hover {
+      background: var(--surface-muted);
+    }
+
+    .icon-btn:active {
+      transform: scale(0.94);
+    }
+
+    .icon-btn.ok {
+      background: var(--ok);
+      color: #ffffff;
+    }
+
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 8px 24px 48px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 20px;
+    }
+
+    .card {
+      background: var(--surface);
+      border-radius: var(--radius);
+      overflow: hidden;
+      border: none;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.06);
+      display: flex;
+      flex-direction: column;
+      animation: fadeIn 0.25s ease;
+    }
+
+    .card.featured {
+      grid-column: span 2;
+    }
+
+    @media (max-width: 720px) {
+      .card.featured {
+        grid-column: span 1;
+      }
+      .header, .container {
+        padding-left: 16px;
+        padding-right: 16px;
+      }
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(8px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .thumb-wrap {
+      background: #09090b;
+      aspect-ratio: 16 / 10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      cursor: zoom-in;
+    }
+
+    .card.featured .thumb-wrap {
+      aspect-ratio: 16 / 9;
+    }
+
+    .thumb-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .card-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px;
+      gap: 10px;
+    }
+
+    .meta {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .filename {
+      font-size: 12px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sub {
+      font-size: 11px;
+      color: var(--ink-soft);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .actions .icon-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: var(--bg);
+      box-shadow: none;
+    }
+
+    .actions .icon-btn:hover {
+      background: var(--surface-muted);
+    }
+
+    .actions .icon-btn.ok {
+      background: var(--ok);
+      color: #ffffff;
+    }
+
+    .empty {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 120px 24px;
+      color: var(--ink-soft);
+    }
+
+    .empty.show {
+      display: flex;
+    }
+
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(9, 9, 11, 0.92);
+      padding: 24px;
+    }
+
+    .lightbox.open {
+      display: flex;
+    }
+
+    .lightbox img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      border-radius: 12px;
+    }
+
+    .lightbox-close {
+      position: fixed;
+      top: 20px;
+      right: 20px;
+      width: 44px;
+      height: 44px;
+      border: none;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+
+    .lightbox-close:hover {
+      background: rgba(255, 255, 255, 0.24);
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <span id="wsDot" class="dot"></span>
+      <span>Received</span>
+    </div>
+    <div class="header-actions">
+      <button type="button" id="btnRefresh" class="icon-btn" aria-label="Refresh" title="Refresh">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="23 4 23 10 17 10"></polyline>
+          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="emptyState" class="empty">
+      <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+        <circle cx="8.5" cy="8.5" r="1.5"></circle>
+        <polyline points="21 15 16 10 5 21"></polyline>
+      </svg>
+    </div>
+    <div id="imageGrid" class="grid"></div>
+  </main>
+
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true">
+    <button type="button" id="btnLightboxClose" class="lightbox-close" aria-label="Close">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="18" y1="6" x2="6" y2="18"></line>
+        <line x1="6" y1="6" x2="18" y2="18"></line>
+      </svg>
+    </button>
+    <img id="lightboxImg" alt="" />
+  </div>
+
+  <script>
+    const imageGrid = document.getElementById('imageGrid');
+    const emptyState = document.getElementById('emptyState');
+    const wsDot = document.getElementById('wsDot');
+    const btnRefresh = document.getElementById('btnRefresh');
+    const lightbox = document.getElementById('lightbox');
+    const lightboxImg = document.getElementById('lightboxImg');
+    const btnLightboxClose = document.getElementById('btnLightboxClose');
+
+    const SVG_COPY = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+    const SVG_CHECK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+    const SVG_DOWNLOAD = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>';
+    const SVG_TRASH = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>';
+
+    let images = [];
+
+    function formatSize(bytes) {
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function formatTime(ts) {
+      const d = new Date(ts || Date.now());
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+
+    // Clipboard API で画像を PNG 変換してコピー（JPEG/WebPでも確実に貼り付け可能）
+    async function copyImageToClipboard(imgUrl, btn) {
+      try {
+        const res = await fetch(imgUrl);
+        const blob = await res.blob();
+        const pngBlob = blob.type === 'image/png' ? blob : await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => {
+            const canvas = document.createElement('canvas');
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+            canvas.getContext('2d').drawImage(img, 0, 0);
+            canvas.toBlob((out) => out ? resolve(out) : reject(new Error('toBlob failed')), 'image/png');
+          };
+          img.onerror = reject;
+          img.src = URL.createObjectURL(blob);
+        });
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+        btn.classList.add('ok');
+        btn.innerHTML = SVG_CHECK;
+        setTimeout(() => {
+          btn.classList.remove('ok');
+          btn.innerHTML = SVG_COPY;
+        }, 1200);
+      } catch (e) {}
+    }
+
+    function renderImages() {
+      imageGrid.innerHTML = '';
+      if (images.length === 0) {
+        emptyState.classList.add('show');
+        return;
+      }
+      emptyState.classList.remove('show');
+
+      images.forEach((item, index) => {
+        const url = `/api/received-images/${encodeURIComponent(item.filename)}`;
+        const card = document.createElement('article');
+        card.className = index === 0 ? 'card featured' : 'card';
+
+        const thumbWrap = document.createElement('div');
+        thumbWrap.className = 'thumb-wrap';
+        const img = document.createElement('img');
+        img.src = url;
+        img.alt = item.filename;
+        img.loading = index < 4 ? 'eager' : 'lazy';
+        thumbWrap.appendChild(img);
+        thumbWrap.addEventListener('click', () => {
+          lightboxImg.src = url;
+          lightbox.classList.add('open');
+        });
+
+        const bar = document.createElement('div');
+        bar.className = 'card-bar';
+
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'filename';
+        nameEl.textContent = item.filename;
+        const subEl = document.createElement('div');
+        subEl.className = 'sub';
+        subEl.textContent = `${formatTime(item.createdAt)} · ${formatSize(item.size || 0)}`;
+        meta.appendChild(nameEl);
+        meta.appendChild(subEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+
+        const btnCopy = document.createElement('button');
+        btnCopy.type = 'button';
+        btnCopy.className = 'icon-btn';
+        btnCopy.setAttribute('aria-label', 'Copy');
+        btnCopy.title = 'Copy';
+        btnCopy.innerHTML = SVG_COPY;
+        btnCopy.addEventListener('click', () => copyImageToClipboard(url, btnCopy));
+
+        const btnDl = document.createElement('a');
+        btnDl.className = 'icon-btn';
+        btnDl.href = url;
+        btnDl.download = item.filename;
+        btnDl.setAttribute('aria-label', 'Download');
+        btnDl.title = 'Download';
+        btnDl.innerHTML = SVG_DOWNLOAD;
+
+        const btnDel = document.createElement('button');
+        btnDel.type = 'button';
+        btnDel.className = 'icon-btn';
+        btnDel.setAttribute('aria-label', 'Delete');
+        btnDel.title = 'Delete';
+        btnDel.innerHTML = SVG_TRASH;
+        btnDel.addEventListener('click', async () => {
+          const res = await fetch(url, { method: 'DELETE' });
+          if (res.ok) {
+            images = images.filter(x => x.filename !== item.filename);
+            renderImages();
+          }
+        });
+
+        actions.appendChild(btnCopy);
+        actions.appendChild(btnDl);
+        actions.appendChild(btnDel);
+
+        bar.appendChild(meta);
+        bar.appendChild(actions);
+
+        card.appendChild(thumbWrap);
+        card.appendChild(bar);
+        imageGrid.appendChild(card);
+      });
+    }
+
+    async function loadImages() {
+      try {
+        const res = await fetch('/api/received-images', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        images = Array.isArray(data.images) ? data.images : [];
+        renderImages();
+      } catch (e) {}
+    }
+
+    function connectWs() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}`);
+      ws.addEventListener('open', () => {
+        wsDot.classList.add('online');
+        ws.send(JSON.stringify({ type: 'register', clientType: 'received' }));
+      });
+      ws.addEventListener('message', (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'image_received' && msg.image) {
+            images = [msg.image, ...images.filter(x => x.filename !== msg.image.filename)];
+            renderImages();
+          } else if (msg.type === 'image_deleted' && msg.filename) {
+            images = images.filter(x => x.filename !== msg.filename);
+            renderImages();
+          }
+        } catch (e) {}
+      });
+      ws.addEventListener('close', () => {
+        wsDot.classList.remove('online');
+        setTimeout(connectWs, 2000);
+      });
+    }
+
+    function closeLightbox() {
+      lightbox.classList.remove('open');
+      lightboxImg.src = '';
+    }
+
+    btnLightboxClose.addEventListener('click', closeLightbox);
+    lightbox.addEventListener('click', (e) => {
+      if (e.target === lightbox) closeLightbox();
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeLightbox();
+    });
+    btnRefresh.addEventListener('click', loadImages);
+
+    loadImages();
+    connectWs();
+  </script>
+</body>
+</html>

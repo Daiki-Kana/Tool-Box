@@ -7,6 +7,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const express = require('express');
 const { WebSocketServer } = require('ws');
@@ -866,6 +867,200 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json());
+
+// ------------------------------------------------------------------------------
+// スマホからの画像受信・ローカル限定ギャラリー (/received)
+// ------------------------------------------------------------------------------
+const RECEIVED_IMAGES_DIR = path.join(os.homedir(), 'Pictures', 'ToolBox');
+const ALLOWED_IMAGE_TYPES = {
+  'image/png': { ext: 'png', mime: 'image/png' },
+  'image/jpeg': { ext: 'jpg', mime: 'image/jpeg' },
+  'image/jpg': { ext: 'jpg', mime: 'image/jpeg' },
+  'image/webp': { ext: 'webp', mime: 'image/webp' },
+  'image/gif': { ext: 'gif', mime: 'image/gif' }
+};
+const EXT_TO_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif'
+};
+let latestReceivedImageId = 0;
+let receivedImages = [];
+
+function ensureReceivedDir() {
+  try {
+    fs.mkdirSync(RECEIVED_IMAGES_DIR, { recursive: true });
+  } catch (e) {}
+}
+
+function loadExistingReceivedImages() {
+  ensureReceivedDir();
+  try {
+    const entries = fs.readdirSync(RECEIVED_IMAGES_DIR)
+      .filter((name) => Object.prototype.hasOwnProperty.call(EXT_TO_MIME, path.extname(name).toLowerCase()))
+      .map((name) => {
+        const full = path.join(RECEIVED_IMAGES_DIR, name);
+        const st = fs.statSync(full);
+        return {
+          filename: name,
+          mime: EXT_TO_MIME[path.extname(name).toLowerCase()],
+          size: st.size,
+          createdAt: st.mtimeMs
+        };
+      })
+      .filter((item) => item.size > 0)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 200);
+    receivedImages = entries.map((item, idx) => ({ id: entries.length - idx, ...item }));
+    latestReceivedImageId = receivedImages.length > 0 ? receivedImages[0].id : 0;
+  } catch (e) {
+    receivedImages = [];
+  }
+}
+
+loadExistingReceivedImages();
+
+// トンネル（Cloudflare / Tailscale）経由は127.0.0.1からプロキシされるため転送ヘッダも確認して遮断
+function isLocalRequest(req) {
+  const proxyHeaders = [
+    'x-forwarded-for',
+    'x-real-ip',
+    'cf-connecting-ip',
+    'forwarded',
+    'x-forwarded-host',
+    'tailscale-user-login'
+  ];
+  if (proxyHeaders.some((h) => Boolean(req.headers[h]))) {
+    return false;
+  }
+  const addr = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function verifyImageMagic(buf, ext) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return false;
+  if (ext === 'png') {
+    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  }
+  if (ext === 'jpg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (ext === 'gif') {
+    const hdr = buf.subarray(0, 6).toString('ascii');
+    return hdr === 'GIF87a' || hdr === 'GIF89a';
+  }
+  if (ext === 'webp') {
+    return buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  }
+  return false;
+}
+
+function broadcastToReceivedClients(payloadObj) {
+  const raw = JSON.stringify(payloadObj);
+  for (const [sock, inf] of clients.entries()) {
+    if (sock.readyState === sock.OPEN && inf.type === 'received') {
+      try { sock.send(raw); } catch (e) {}
+    }
+  }
+}
+
+function formatImageTimestamp(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+function requireLocalOnly(req, res, next) {
+  if (!isLocalRequest(req)) {
+    return res.status(403).send('Forbidden');
+  }
+  next();
+}
+
+app.get(['/received', '/received.html'], requireLocalOnly, (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'received.html'));
+});
+
+app.post(
+  '/api/upload-image',
+  express.raw({ type: Object.keys(ALLOWED_IMAGE_TYPES), limit: '25mb' }),
+  (req, res) => {
+    const rawType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    const typeInfo = ALLOWED_IMAGE_TYPES[rawType];
+    if (!typeInfo) {
+      return res.status(415).json({ ok: false, error: 'unsupported_type' });
+    }
+    const buf = req.body;
+    if (!verifyImageMagic(buf, typeInfo.ext)) {
+      return res.status(400).json({ ok: false, error: 'invalid_image' });
+    }
+    try {
+      ensureReceivedDir();
+      const rand = crypto.randomBytes(2).toString('hex');
+      const filename = `${formatImageTimestamp(new Date())}_${rand}.${typeInfo.ext}`;
+      const fullPath = path.join(RECEIVED_IMAGES_DIR, filename);
+      fs.writeFileSync(fullPath, buf);
+
+      latestReceivedImageId += 1;
+      const entry = {
+        id: latestReceivedImageId,
+        filename,
+        mime: typeInfo.mime,
+        size: buf.length,
+        createdAt: Date.now()
+      };
+      receivedImages.unshift(entry);
+      if (receivedImages.length > 200) receivedImages.length = 200;
+
+      broadcastToReceivedClients({ type: 'image_received', image: entry });
+      res.json({ ok: true, id: entry.id, filename: entry.filename, size: entry.size });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: 'save_failed' });
+    }
+  }
+);
+
+app.get('/api/received-images', requireLocalOnly, (req, res) => {
+  res.json({ ok: true, dir: RECEIVED_IMAGES_DIR, images: receivedImages });
+});
+
+app.get('/api/received-images/:filename', requireLocalOnly, (req, res) => {
+  const name = String(req.params.filename || '');
+  if (!/^[a-zA-Z0-9._-]+$/.test(name) || path.basename(name) !== name) {
+    return res.status(400).send('Invalid filename');
+  }
+  const mime = EXT_TO_MIME[path.extname(name).toLowerCase()];
+  if (!mime) {
+    return res.status(400).send('Invalid file type');
+  }
+  const fullPath = path.join(RECEIVED_IMAGES_DIR, name);
+  if (!fs.existsSync(fullPath)) {
+    return res.status(404).send('Not found');
+  }
+  res.setHeader('Content-Type', mime);
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(fullPath);
+});
+
+app.delete('/api/received-images/:filename', requireLocalOnly, (req, res) => {
+  const name = String(req.params.filename || '');
+  if (!/^[a-zA-Z0-9._-]+$/.test(name) || path.basename(name) !== name) {
+    return res.status(400).json({ ok: false });
+  }
+  const fullPath = path.join(RECEIVED_IMAGES_DIR, name);
+  try {
+    if (fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+    }
+    receivedImages = receivedImages.filter((item) => item.filename !== name);
+    broadcastToReceivedClients({ type: 'image_deleted', filename: name });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false });
+  }
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 // スマホ・PC共通の単一アプリを提供 (/remote へのアクセスも同一アプリへ)
@@ -944,7 +1139,8 @@ app.get('/api/info', async (req, res) => {
       mobileCount,
       pcCount,
       sleepPrevention: isKeyEngineReady,
-      cameraActive: isCameraActiveNow()
+      cameraActive: isCameraActiveNow(),
+      latestImageId: latestReceivedImageId
     });
   } catch (err) {
     res.status(500).json({ error: '接続情報の生成に失敗しました' });

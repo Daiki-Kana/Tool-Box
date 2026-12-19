@@ -1951,6 +1951,17 @@
           </svg>
           <span>Embed</span>
         </button>
+
+        <!-- Image Send Card (Phone -> PC Browser) -->
+        <button type="button" class="menu-card" id="cardSendImage" aria-label="Send Image">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+            <circle cx="8.5" cy="8.5" r="1.5"></circle>
+            <polyline points="21 15 16 10 5 21"></polyline>
+          </svg>
+          <span>Image</span>
+        </button>
+        <input type="file" id="inputSendImage" accept="image/*" multiple hidden />
       </div>
     </main>
   </div>
@@ -5971,6 +5982,110 @@
     }
     if (embedViewerCloseBtn) {
       embedViewerCloseBtn.addEventListener('click', closeEmbedViewer);
+    }
+
+    // --------------------------------------------------------------------------
+    // スマホからPCブラウザへ画像を送信 (Image Drop)
+    // --------------------------------------------------------------------------
+    const cardSendImage = document.getElementById('cardSendImage');
+    const inputSendImage = document.getElementById('inputSendImage');
+    const DEFAULT_SEND_IMAGE_HTML = cardSendImage ? cardSendImage.innerHTML : '';
+    const SUPPORTED_UPLOAD_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+    let isUploadingImage = false;
+    let sendImageResetTimer = null;
+
+    function setSendImageCardState(state) {
+      if (!cardSendImage) return;
+      if (sendImageResetTimer) {
+        clearTimeout(sendImageResetTimer);
+        sendImageResetTimer = null;
+      }
+      if (state === 'uploading') {
+        cardSendImage.style.opacity = '0.6';
+        const label = cardSendImage.querySelector('span');
+        if (label) label.textContent = '...';
+        return;
+      }
+      cardSendImage.style.opacity = '';
+      if (state === 'ok') {
+        cardSendImage.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#16a34a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg><span>Sent</span>';
+        sendImageResetTimer = setTimeout(() => { cardSendImage.innerHTML = DEFAULT_SEND_IMAGE_HTML; }, 1500);
+      } else if (state === 'error') {
+        cardSendImage.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg><span>Error</span>';
+        sendImageResetTimer = setTimeout(() => { cardSendImage.innerHTML = DEFAULT_SEND_IMAGE_HTML; }, 1800);
+      } else {
+        cardSendImage.innerHTML = DEFAULT_SEND_IMAGE_HTML;
+      }
+    }
+
+    // HEIC等サーバー非対応のMIMEはCanvas経由でJPEGに変換して送信する
+    async function normalizeImageForUpload(file) {
+      const mime = (file.type || '').toLowerCase();
+      if (SUPPORTED_UPLOAD_MIMES.has(mime)) {
+        return { blob: file, mime };
+      }
+      const bitmapUrl = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = reject;
+          el.src = bitmapUrl;
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        canvas.getContext('2d').drawImage(img, 0, 0);
+        const jpgBlob = await new Promise((resolve, reject) => {
+          canvas.toBlob((b) => b ? resolve(b) : reject(new Error('convert_failed')), 'image/jpeg', 0.92);
+        });
+        return { blob: jpgBlob, mime: 'image/jpeg' };
+      } finally {
+        URL.revokeObjectURL(bitmapUrl);
+      }
+    }
+
+    if (cardSendImage && inputSendImage) {
+      cardSendImage.addEventListener('click', () => {
+        if (isUploadingImage) return;
+        inputSendImage.value = '';
+        inputSendImage.click();
+      });
+
+      inputSendImage.addEventListener('change', async () => {
+        const files = Array.from(inputSendImage.files || []);
+        if (files.length === 0 || isUploadingImage) return;
+
+        isUploadingImage = true;
+        setSendImageCardState('uploading');
+        let okCount = 0;
+        const cfg = (typeof getTargetServerConfig === 'function') ? getTargetServerConfig() : { httpOrigin: window.location.origin };
+        const baseOrigin = cfg.httpOrigin || window.location.origin;
+
+        try {
+          for (const file of files) {
+            try {
+              const { blob, mime } = await normalizeImageForUpload(file);
+              const res = await fetch(`${baseOrigin}/api/upload-image`, {
+                method: 'POST',
+                headers: { 'Content-Type': mime },
+                body: blob
+              });
+              if (res.ok) okCount++;
+            } catch (err) {
+              console.warn('[ImageDrop] upload failed:', err);
+            }
+          }
+          if (okCount > 0) {
+            if (navigator.vibrate) try { navigator.vibrate(20); } catch (e) {}
+            setSendImageCardState('ok');
+          } else {
+            setSendImageCardState('error');
+          }
+        } finally {
+          isUploadingImage = false;
+        }
+      });
     }
   </script>
 </body>
