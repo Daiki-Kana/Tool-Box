@@ -147,10 +147,12 @@ class TrayPopupWindow(QtWidgets.QWidget):
         self._cached_qr_url = ""
         self._cached_qr_pixmap = None
 
+        # KWin等のタスクバー管理対象から最初から完全除外するため BypassWindowManagerHint を併用
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.Tool
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.BypassWindowManagerHint
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedWidth(308)
@@ -417,10 +419,12 @@ class CameraPipWindow(QtWidgets.QWidget):
         self._latest_jpeg = None
         self._render_scheduled = False
 
+        # KWin等のタスクバー管理対象から最初から完全除外するため BypassWindowManagerHint を併用
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.Tool
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.BypassWindowManagerHint
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
