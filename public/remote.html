@@ -3239,7 +3239,7 @@
       } catch (err) {
         console.error('[Camera] getUserMedia failed:', err);
         if (cameraLoadingSpinner) cameraLoadingSpinner.classList.remove('active');
-        sendPeerMessage({ type: 'camera_stop' });
+        notifyCameraStop();
         switchView('viewToolMenu');
       }
     }
@@ -3317,6 +3317,16 @@
       }
     }
 
+    // PeerJS 経由時でもサーバー（トレイアプリPiP）へ確実に camera_stop を届ける
+    function notifyCameraStop() {
+      sendPeerMessage({ type: 'camera_stop' });
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        try {
+          socket.send(JSON.stringify({ type: 'camera_stop' }));
+        } catch (e) {}
+      }
+    }
+
     // スマホ側: ライブカメラ配信の終了
     function stopLiveCamera() {
       stopWsCameraFrameLoop();
@@ -3333,8 +3343,8 @@
       }
       isCameraStreaming = false;
 
-      // ホストへ停止を通知
-      sendPeerMessage({ type: 'camera_stop' });
+      // ホストおよびサーバーへ停止を確実に通知
+      notifyCameraStop();
       switchView('viewToolMenu');
     }
 
@@ -5244,6 +5254,9 @@
     window.addEventListener('pageshow', () => {
       if (isAwakeEnabled) requestWakeLock();
       ensureWsReconnected();
+    });
+    window.addEventListener('pagehide', () => {
+      if (isCameraStreaming) stopLiveCamera();
     });
     window.addEventListener('online', ensureWsReconnected);
 

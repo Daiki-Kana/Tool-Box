@@ -944,7 +944,7 @@ app.get('/api/info', async (req, res) => {
       mobileCount,
       pcCount,
       sleepPrevention: isKeyEngineReady,
-      cameraActive: isCameraStreamActive
+      cameraActive: isCameraActiveNow()
     });
   } catch (err) {
     res.status(500).json({ error: '接続情報の生成に失敗しました' });
@@ -956,7 +956,34 @@ app.get('/api/info', async (req, res) => {
 // ------------------------------------------------------------------------------
 let isCameraStreamActive = false;
 let latestCameraJpeg = null;
+let cameraOwnerWs = null;
+let lastCameraActivityAt = 0;
+let hasCameraFrameReceived = false;
+let cameraStopCooldownUntil = 0;
 const mjpegClients = new Set();
+const CAMERA_FRAME_TIMEOUT_MS = 5000;
+const CAMERA_START_TIMEOUT_MS = 30000;
+
+function stopCameraStreamState(withCooldown = false) {
+  isCameraStreamActive = false;
+  latestCameraJpeg = null;
+  cameraOwnerWs = null;
+  lastCameraActivityAt = 0;
+  hasCameraFrameReceived = false;
+  if (withCooldown) {
+    cameraStopCooldownUntil = Date.now() + 1500;
+  }
+}
+
+function isCameraActiveNow() {
+  if (!isCameraStreamActive) return false;
+  const timeoutMs = hasCameraFrameReceived ? CAMERA_FRAME_TIMEOUT_MS : CAMERA_START_TIMEOUT_MS;
+  if (Date.now() - lastCameraActivityAt > timeoutMs) {
+    stopCameraStreamState(false);
+    return false;
+  }
+  return true;
+}
 
 function pushCameraFrameToMjpeg(jpegBuf) {
   latestCameraJpeg = jpegBuf;
@@ -1009,8 +1036,7 @@ app.get('/api/camera-stream', (req, res) => {
 });
 
 app.post('/api/camera-stop', (req, res) => {
-  isCameraStreamActive = false;
-  latestCameraJpeg = null;
+  stopCameraStreamState(true);
   const stopMsg = JSON.stringify({ type: 'camera_closed_by_host' });
   for (const [sock, inf] of clients.entries()) {
     if (sock.readyState === sock.OPEN && !isPcClientType(inf.type)) {
@@ -1227,7 +1253,14 @@ wss.on('connection', (ws, req) => {
     if (isBinary) {
       const jpegBuf = Buffer.isBuffer(message) ? message : Buffer.from(message);
       if (jpegBuf.length >= 2 && jpegBuf[0] === 0xff && jpegBuf[1] === 0xd8) {
+        // camera_stop 直後に遅れて届いたフレームでPiPが再オープンするのを防止
+        if (!isCameraStreamActive && Date.now() < cameraStopCooldownUntil) {
+          return;
+        }
         isCameraStreamActive = true;
+        cameraOwnerWs = ws;
+        lastCameraActivityAt = Date.now();
+        hasCameraFrameReceived = true;
         pushCameraFrameToMjpeg(jpegBuf);
       }
       return;
@@ -1275,16 +1308,34 @@ wss.on('connection', (ws, req) => {
 
       // カメラ配信制御・フレーム中継（トレイPiP用）
       if (data.type === 'camera_start') {
+        cameraStopCooldownUntil = 0;
         isCameraStreamActive = true;
+        cameraOwnerWs = ws;
+        lastCameraActivityAt = Date.now();
+        hasCameraFrameReceived = false;
         return;
       }
       if (data.type === 'camera_stop') {
-        isCameraStreamActive = false;
-        latestCameraJpeg = null;
+        stopCameraStreamState(true);
+        // PC側ブラウザのPiPオーバーレイにも停止通知を中継
+        if (!isPcClientType(clientInfo.type)) {
+          const stopRaw = JSON.stringify({ type: 'camera_stop', __fromWsRelay: true });
+          for (const [sock, inf] of clients.entries()) {
+            if (sock !== ws && sock.readyState === sock.OPEN && isPcClientType(inf.type)) {
+              sock.send(stopRaw);
+            }
+          }
+        }
         return;
       }
       if (data.type === 'camera_frame' && data.data) {
+        if (!isCameraStreamActive && Date.now() < cameraStopCooldownUntil) {
+          return;
+        }
         isCameraStreamActive = true;
+        cameraOwnerWs = ws;
+        lastCameraActivityAt = Date.now();
+        hasCameraFrameReceived = true;
         const rawB64 = String(data.data);
         const commaIdx = rawB64.indexOf(',');
         const b64 = commaIdx >= 0 ? rawB64.slice(commaIdx + 1) : rawB64;
@@ -1375,6 +1426,9 @@ wss.on('connection', (ws, req) => {
 
   ws.on('close', () => {
     clients.delete(ws);
+    if (cameraOwnerWs === ws) {
+      stopCameraStreamState(false);
+    }
     console.log(`[WebSocket] クライアント切断 (${clientInfo.type})`);
     broadcastStatus();
   });
