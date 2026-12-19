@@ -382,10 +382,9 @@ class TrayPopupWindow(QtWidgets.QWidget):
         screen = QtGui.QGuiApplication.screenAt(QtGui.QCursor.pos()) or QtGui.QGuiApplication.primaryScreen()
         geo = screen.availableGeometry()
         self.adjustSize()
-        pos = QtGui.QCursor.pos()
-        # トレイアイコン付近に収まるよう位置補正
-        x = min(max(geo.left() + 12, pos.x() - self.width() // 2), geo.right() - self.width() - 12)
-        y = geo.bottom() - self.height() - 12 if pos.y() > geo.center().y() else geo.top() + 12
+        # 画面中央（利用可能領域基準）に配置
+        x = geo.x() + (geo.width() - self.width()) // 2
+        y = geo.y() + (geo.height() - self.height()) // 2
         self.move(x, y)
         self.show()
         self.raise_()
