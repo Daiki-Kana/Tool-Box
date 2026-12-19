@@ -1552,8 +1552,9 @@
       position: fixed;
       right: 24px;
       bottom: 24px;
-      width: 320px;
-      height: 214px;
+      /* 画面右下に大きめ表示しつつ、小画面でもはみ出さないよう割合上限を設定 */
+      width: min(560px, 42vw);
+      height: min(360px, 48vh);
       max-width: calc(100vw - 32px);
       max-height: calc(100vh - 32px);
       background: #09090b;

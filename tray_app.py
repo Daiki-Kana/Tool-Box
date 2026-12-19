@@ -401,6 +401,12 @@ class CameraPipWindow(QtWidgets.QWidget):
     frame_received = QtCore.Signal(bytes)
     closed_by_user = QtCore.Signal()
 
+    DEFAULT_WIDTH = 560
+    DEFAULT_HEIGHT = 360
+    MIN_WIDTH = 320
+    MIN_HEIGHT = 210
+    SCREEN_MARGIN = 20
+
     def __init__(self):
         super().__init__()
         self._running = False
@@ -413,7 +419,6 @@ class CameraPipWindow(QtWidgets.QWidget):
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(320, 210)
 
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -425,12 +430,12 @@ class CameraPipWindow(QtWidgets.QWidget):
             #PipCard {
                 background-color: #111113;
                 border: none;
-                border-radius: 14px;
+                border-radius: 16px;
             }
             #PipCloseBtn {
                 background-color: rgba(17, 17, 19, 0.72);
                 border: none;
-                border-radius: 14px;
+                border-radius: 16px;
             }
             #PipCloseBtn:hover {
                 background-color: rgba(24, 24, 27, 0.92);
@@ -439,21 +444,43 @@ class CameraPipWindow(QtWidgets.QWidget):
         )
 
         self.video_label = QtWidgets.QLabel(self.card)
-        self.video_label.setGeometry(0, 0, 320, 210)
         self.video_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.video_label.setText("Connecting Camera...")
-        self.video_label.setStyleSheet("color: #A1A1AA; font-size: 12px; background: transparent; border: none;")
+        self.video_label.setStyleSheet("color: #A1A1AA; font-size: 13px; background: transparent; border: none;")
 
         self.btn_close = QtWidgets.QPushButton(self.card)
         self.btn_close.setObjectName("PipCloseBtn")
-        self.btn_close.setFixedSize(28, 28)
-        self.btn_close.move(284, 8)
-        self.btn_close.setIcon(render_svg_icon(SVG_CLOSE, "#FFFFFF", 14))
+        self.btn_close.setFixedSize(32, 32)
+        self.btn_close.setIcon(render_svg_icon(SVG_CLOSE, "#FFFFFF", 16))
         self.btn_close.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_close.clicked.connect(self._on_close_clicked)
 
         root.addWidget(self.card)
+        self._apply_window_geometry(reset_position=True)
         self.frame_received.connect(self._render_frame)
+
+    def _compute_pip_size(self, screen: QtGui.QScreen | None) -> tuple[int, int]:
+        """画面サイズに応じて大きめ（最大560x360）のPiPサイズを算出する"""
+        if not screen:
+            return self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT
+        geo = screen.availableGeometry()
+        w = min(self.DEFAULT_WIDTH, max(self.MIN_WIDTH, int(geo.width() * 0.45)))
+        h = min(self.DEFAULT_HEIGHT, max(self.MIN_HEIGHT, int(geo.height() * 0.50)))
+        return w, h
+
+    def _apply_window_geometry(self, reset_position: bool = False):
+        """PiPウィンドウのサイズ・子要素配置を更新し、必要に応じて右下へ配置する"""
+        screen = self.screen() or QtGui.QGuiApplication.primaryScreen()
+        w, h = self._compute_pip_size(screen)
+        self.setFixedSize(w, h)
+        self.video_label.setGeometry(0, 0, w, h)
+        self.btn_close.move(w - self.btn_close.width() - 10, 10)
+        if reset_position and screen:
+            geo = screen.availableGeometry()
+            # 右下にマージンを取って配置（right()/bottom()は1px小さいためwidth()/height()で算出）
+            x = geo.x() + geo.width() - w - self.SCREEN_MARGIN
+            y = geo.y() + geo.height() - h - self.SCREEN_MARGIN
+            self.move(x, y)
 
     def _on_close_clicked(self):
         self.stop_stream()
@@ -461,10 +488,7 @@ class CameraPipWindow(QtWidgets.QWidget):
 
     def start_stream(self):
         if not self._positioned:
-            screen = QtGui.QGuiApplication.primaryScreen()
-            if screen:
-                geo = screen.availableGeometry()
-                self.move(geo.right() - self.width() - 20, geo.bottom() - self.height() - 20)
+            self._apply_window_geometry(reset_position=True)
             self._positioned = True
 
         self.show()
@@ -476,6 +500,7 @@ class CameraPipWindow(QtWidgets.QWidget):
 
     def stop_stream(self):
         self._running = False
+        self._positioned = False
         self.hide()
         self.video_label.setPixmap(QtGui.QPixmap())
         self.video_label.setText("Connecting Camera...")
