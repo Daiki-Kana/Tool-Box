@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -20,10 +21,31 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtSvg, QtWidgets
 
-BASE_DIR = Path(__file__).resolve().parent
+def resolve_base_dir() -> Path:
+    """通常実行および PyInstaller 同梱（Windows / macOS .app）時の server.js 配置先を解決する"""
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates = [
+            exe_dir / "server",
+            exe_dir.parent / "Resources" / "server",  # macOS .app/Contents/Resources/server
+            exe_dir,
+        ]
+        for cand in candidates:
+            if (cand / "server.js").exists():
+                return cand
+        return exe_dir
+    return Path(__file__).resolve().parent
+
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+
+BASE_DIR = resolve_base_dir()
 PORT = int(os.environ.get("PORT", "3000"))
 API_BASE = f"http://127.0.0.1:{PORT}"
-LOG_PATH = Path("/tmp/webslideswitch.log")
+TEMP_DIR = Path(tempfile.gettempdir())
+LOG_PATH = TEMP_DIR / "webslideswitch.log"
 
 # モノトーン・アイコンファースト用 SVG 定義
 SVG_CLOSE = """<svg viewBox="0 0 24 24" fill="none" stroke="COLOR" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"""
@@ -147,13 +169,15 @@ class TrayPopupWindow(QtWidgets.QWidget):
         self._cached_qr_url = ""
         self._cached_qr_pixmap = None
 
-        # KWin等のタスクバー管理対象から最初から完全除外するため BypassWindowManagerHint を併用
-        self.setWindowFlags(
+        # KWin(Linux X11)等のタスクバー管理対象から除外するため Linux のみ BypassWindowManagerHint を併用
+        flags = (
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.Tool
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
-            | QtCore.Qt.WindowType.BypassWindowManagerHint
         )
+        if IS_LINUX:
+            flags |= QtCore.Qt.WindowType.BypassWindowManagerHint
+        self.setWindowFlags(flags)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedWidth(308)
 
@@ -418,13 +442,15 @@ class CameraPipWindow(QtWidgets.QWidget):
         self._latest_jpeg = None
         self._render_scheduled = False
 
-        # KWin等のタスクバー管理対象から最初から完全除外するため BypassWindowManagerHint を併用
-        self.setWindowFlags(
+        # KWin(Linux X11)等のタスクバー管理対象から除外するため Linux のみ BypassWindowManagerHint を併用
+        flags = (
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.Tool
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
-            | QtCore.Qt.WindowType.BypassWindowManagerHint
         )
+        if IS_LINUX:
+            flags |= QtCore.Qt.WindowType.BypassWindowManagerHint
+        self.setWindowFlags(flags)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         root = QtWidgets.QVBoxLayout(self)
@@ -641,16 +667,42 @@ class WebSlideSwitchTrayApp:
             return False
 
     def _resolve_node_binary(self) -> str:
+        # 1. インストーラ同梱の Node.js バイナリを最優先で使用
+        node_name = "node.exe" if IS_WIN else "node"
+        bundled_candidates = [
+            BASE_DIR / "runtime" / node_name,
+            BASE_DIR / node_name,
+        ]
+        for cand in bundled_candidates:
+            if cand.exists() and (IS_WIN or os.access(cand, os.X_OK)):
+                return str(cand)
+
+        # 2. PATH 上の node を探索
         found = shutil.which("node")
         if found:
             return found
-        candidates = [
-            Path.home() / ".local" / "bin" / "node",
-            Path("/usr/local/bin/node"),
-            Path("/usr/bin/node"),
-        ]
+
+        # 3. OS 別の標準インストール先を探索
+        if IS_WIN:
+            candidates = [
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "node.exe",
+                Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "nodejs" / "node.exe",
+                Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "node" / "node.exe",
+            ]
+        elif IS_MAC:
+            candidates = [
+                Path("/opt/homebrew/bin/node"),
+                Path("/usr/local/bin/node"),
+                Path("/opt/local/bin/node"),
+            ]
+        else:
+            candidates = [
+                Path.home() / ".local" / "bin" / "node",
+                Path("/usr/local/bin/node"),
+                Path("/usr/bin/node"),
+            ]
         for cand in candidates:
-            if cand.exists() and os.access(cand, os.X_OK):
+            if cand.exists() and (IS_WIN or os.access(cand, os.X_OK)):
                 return str(cand)
         return ""
 
@@ -671,13 +723,20 @@ class WebSlideSwitchTrayApp:
             return
 
         try:
+            popen_kwargs = {}
+            if IS_WIN:
+                popen_kwargs["creationflags"] = (
+                    subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
             with open(LOG_PATH, "ab") as log_fp:
                 self.server_proc = subprocess.Popen(
                     [node_bin, str(BASE_DIR / "server.js")],
                     cwd=str(BASE_DIR),
                     stdout=log_fp,
                     stderr=subprocess.STDOUT,
-                    start_new_session=True,
+                    **popen_kwargs,
                 )
             self.last_error = ""
         except Exception as err:
@@ -686,7 +745,16 @@ class WebSlideSwitchTrayApp:
     def _stop_server(self):
         if self.server_proc and self.server_proc.poll() is None:
             try:
-                os.killpg(self.server_proc.pid, signal.SIGTERM)
+                if IS_WIN:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(self.server_proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        check=False,
+                    )
+                else:
+                    os.killpg(self.server_proc.pid, signal.SIGTERM)
             except Exception:
                 try:
                     self.server_proc.terminate()
@@ -772,7 +840,7 @@ def main():
     app.setDesktopFileName("WebSlideSwitch")
     app.setWindowIcon(create_tray_icon(False, True))
 
-    lock_file = QtCore.QLockFile("/tmp/webslideswitch_tray.lock")
+    lock_file = QtCore.QLockFile(str(TEMP_DIR / "webslideswitch_tray.lock"))
     lock_file.setStaleLockTime(0)
     if not lock_file.tryLock(100):
         sys.exit(0)

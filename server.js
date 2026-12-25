@@ -25,13 +25,25 @@ const PORT = process.env.PORT || 3000;
 // 1. OS別 ネイティブ キーストローク / マウス送信管理 (Windows & Linux対応)
 // ------------------------------------------------------------------------------
 const IS_WIN = process.platform === 'win32';
+const IS_MAC = process.platform === 'darwin';
 const IS_LINUX = process.platform === 'linux';
 const { execFileSync } = require('child_process');
 
 let engineProcess = null;
-let engineMode = null; // 'windows' | 'linux_uinput' | 'linux_cli' | null
+let engineMode = null; // 'windows' | 'mac_osascript' | 'linux_uinput' | 'linux_cli' | null
 let isKeyEngineReady = false;
 let linuxInputTool = null; // 'ydotool' | 'wtype' | 'xdotool' | null
+
+// macOS環境で osascript が利用可能か確認
+function canUseMacOsascript() {
+  if (!IS_MAC) return false;
+  try {
+    execFileSync('which', ['osascript'], { stdio: 'ignore' });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 
 // Linux環境で /dev/uinput に書き込み可能か確認
 function canUseLinuxUInput() {
@@ -113,6 +125,19 @@ function initNativeKeyEngine() {
     return;
   }
 
+  if (IS_MAC) {
+    if (canUseMacOsascript()) {
+      engineMode = 'mac_osascript';
+      isKeyEngineReady = true;
+      console.log('[NativeKey] macOS入力エンジン (osascript) が利用可能です');
+    } else {
+      engineMode = null;
+      isKeyEngineReady = false;
+      console.log('[NativeKey] macOS osascript 未検出のため、サーバー中継・Web機能のみで動作します');
+    }
+    return;
+  }
+
   if (IS_LINUX && canUseLinuxUInput()) {
     const pyScriptPath = path.join(__dirname, 'native_keys_linux.py');
     engineMode = 'linux_uinput';
@@ -181,6 +206,74 @@ function runLinuxCliAction(data) {
   return false;
 }
 
+// macOS用 osascript フォールバックディスパッチ（アクセシビリティ権限が必要）
+function runMacOsascriptAction(data) {
+  if (!IS_MAC || !data) return false;
+  const runScript = (script) => {
+    spawn('osascript', ['-e', script], { stdio: 'ignore', detached: true }).unref();
+    return true;
+  };
+  try {
+    const actionKeyCodeMap = {
+      next: 124, // Right Arrow
+      prev: 123, // Left Arrow
+      first: 115, // Home
+      last: 119, // End
+      play_pause: 49, // Space
+      start_slideshow: 96, // F5
+      exit_slideshow: 53 // Escape
+    };
+    const actionCharMap = {
+      black: 'b',
+      white: 'w',
+      pointer: 'l'
+    };
+    const specialKeyCodeMap = {
+      ENTER: 36,
+      BACKSPACE: 51,
+      TAB: 48,
+      ESC: 53,
+      UP: 126,
+      DOWN: 125,
+      LEFT: 123,
+      RIGHT: 124
+    };
+    if (data.type === 'command') {
+      const action = data.action;
+      if (Object.prototype.hasOwnProperty.call(actionKeyCodeMap, action)) {
+        return runScript(`tell application "System Events" to key code ${actionKeyCodeMap[action]}`);
+      }
+      if (Object.prototype.hasOwnProperty.call(actionCharMap, action)) {
+        return runScript(`tell application "System Events" to keystroke "${actionCharMap[action]}"`);
+      }
+      if (action === 'copy') {
+        return runScript('tell application "System Events" to keystroke "c" using command down');
+      }
+      if (action === 'paste') {
+        return runScript('tell application "System Events" to keystroke "v" using command down');
+      }
+    } else if (data.type === 'clipboard') {
+      if (data.action === 'copy') {
+        return runScript('tell application "System Events" to keystroke "c" using command down');
+      }
+      if (data.action === 'paste') {
+        return runScript('tell application "System Events" to keystroke "v" using command down');
+      }
+    } else if (data.type === 'keyboard_key') {
+      const key = String(data.key || '').toUpperCase();
+      if (Object.prototype.hasOwnProperty.call(specialKeyCodeMap, key)) {
+        return runScript(`tell application "System Events" to key code ${specialKeyCodeMap[key]}`);
+      }
+    } else if (data.type === 'keyboard_text' && data.text) {
+      const escaped = String(data.text).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      return runScript(`tell application "System Events" to keystroke "${escaped}"`);
+    }
+  } catch (err) {
+    console.warn('[NativeKey macOS] 実行エラー:', err.message);
+  }
+  return false;
+}
+
 function isPipeEngineActive() {
   return engineMode === 'windows' || engineMode === 'linux_uinput';
 }
@@ -188,6 +281,9 @@ function isPipeEngineActive() {
 // キー送信実行関数
 function sendNativeKey(action) {
   if (!isPipeEngineActive()) {
+    if (engineMode === 'mac_osascript') {
+      return runMacOsascriptAction({ type: 'command', action });
+    }
     return runLinuxCliAction({ type: 'command', action });
   }
   const cmd = action.toUpperCase();
@@ -273,6 +369,9 @@ function handleNativeAction(data) {
   if (!data) return false;
 
   if (!isPipeEngineActive()) {
+    if (engineMode === 'mac_osascript') {
+      return runMacOsascriptAction(data);
+    }
     return runLinuxCliAction(data);
   }
 

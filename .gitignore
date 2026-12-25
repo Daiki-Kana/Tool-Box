@@ -6,3 +6,9 @@ public/app.js
 Thumbs.db
 .vercel
 .env*
+__pycache__/
+build/
+dist/
+dist-installer/
+build-stage/
+installer/assets/
